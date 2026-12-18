@@ -650,8 +650,8 @@ bool ProbeExecutor::onCommand(const char* token, size_t len, uint8_t reply_slot,
           }
         } else if (ops == PROBE_OP_RELAY_TX) {
           // Transmit a frame the CONTROLLER built, verbatim. No session, no target, and
-          // nothing here reads the payload: this node is a transport. Authorisation was
-          // settled above (signature, freshness, replay ring, `obs` binding).
+          // nothing here reads the payload: this node is a transport. Signature, freshness
+          // and the `obs` binding were settled above; the replay ring is checked below.
           //
           // Same shared-key refusal as MANAGE, and for a sharper reason. Every published
           // image trusts the same deployment key, and applyPrefs() seeds an unset
@@ -679,10 +679,20 @@ bool ProbeExecutor::onCommand(const char* token, size_t len, uint8_t reply_slot,
               int raw_len = probeB64UrlDecode(fr, fr_len, raw, sizeof(raw));
               if (raw_len <= 0) {
                 reject = PRJ_BAD_CMD;
+              // REPLAY. This branch returns before the chain below that peeks and commits
+              // the nonce ring, so a captured relay token could be re-sent for its whole
+              // exp window and each copy keyed the frame on air again. Receivers drop the
+              // byte-identical repeat, but the airtime is spent and the relay budget with
+              // it. Same peek -> charge -> commit split as the session chain, for the same
+              // reason: a rate refusal must not evict ring slots.
+              } else if (probeNonceSeen(&_nonces, nonce)) {
+                reject = PRJ_REPLAY;                // peek: ring untouched
               } else if (!_relay_limiter.allow(nowSecs())) {
                 // Relay TX is airtime this node's operator did not individually approve,
                 // so it carries its own budget on top of the session limiter.
                 reject = PRJ_RATE;
+              } else if (!probeNonceAccept(&_nonces, nonce)) {
+                reject = PRJ_REPLAY;                // commit
               } else {
                 mesh::Packet* pkt = _mesh->obtainNewPacket();
                 if (pkt == NULL) {
