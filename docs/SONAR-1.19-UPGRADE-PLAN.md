@@ -75,34 +75,89 @@ Conflicting files: `.gitignore`, `README.md`, `simple_repeater/MyMesh.{cpp,h}`,
 - Version: `v1.19.0.<build>-observer-sonar-<hash>`, with the build number continuing from
   21.
 
-### 2. Limits
+### 2. Limits — DONE 2026-12-21
 Decided 2026-12-21: **Echo controls** the limits, and Sonar takes the **full 1.19 merge**.
-- **Firmware:** the relay cap becomes a setting Echo can change (`probe.relay_max`, through
-  the console), with a high default. LoRa-update frames get a counter of their own, so an
-  update can never use up what polls and Find Best Route need. A runaway backstop stays
-  compiled in.
-- **Echo:** Find Best Route and relay traffic stop counting against the 30-an-hour poll
-  budget, and the LoRa-update cap is raised to match the firmware.
+- **Firmware:** two relay pools. Update frames (signed `"pool":"ota"`) get 1200/hour;
+  everything else gets 240/hour (was one shared 120).
+  - Both are settable over the console: `set probe.relaymax N` / `set probe.otamax N`.
+  - A one-a-second backstop (3600/hour) is compiled in.
+- **Echo:** Find Best Route, relay recovery and updates are off the poll budget.
+  - Settings: `probe_relay_max_per_hour` (200), `probe_ota_relay_max_per_hour` (1000).
+  - Each is clamped to the node's firmware: 1.19+ Sonar 240 / 1200; older Sonar 100
+    update, with relay + update together under 110.
 
-### 3. Build checks (this PC)
-- Build all three boards.
-- Each app image must fit its partition with headroom. Today's V3 image is 1.67 MB, and
-  1.19's MQTT code is larger.
-- Each `.bin` must contain the OTA path: channel URL, `sonar-manifest-v1`, and the
-  signature-check strings.
-- Grep for `probe_controller_pubkey` next to `otaFromManifest`.
-- Python and protocol tests (`tools/run_probe_tests.sh`). The native C++ tests can't run on
-  this PC.
+### 3. Build checks (this PC) — DONE 2026-12-21
+Dry run of `release-sonar.sh 21` on the prod channel (`http://ota.rflab.io/v`): nothing
+published.
+
+| Check | V3 | V4 | G2 |
+|---|---|---|---|
+| Builds | 52.1 % of slot | 27.1 % | 27.6 % |
+| Reduced TLS | active | not needed (PSRAM) | not needed (PSRAM) |
+| Image gate | pass | pass | pass |
+| Manifest signature (release tool) | pass | pass | pass |
+| Flash layout = release 20 | yes | yes | no field node |
+
+Release 20's own update code, replayed against the new manifests (signature, buffer sizes,
+merged-image refusal, layout, version):
+- It accepts all three.
+- 1.17.1.x → v1.19.0.21 reads as "update available (new base)".
+
+1.19 → 1.19 on Sonar is never a "channel switch" (one channel), so it uses the plain
+build-number compare, the same as today.
+
+Probe/policy/codec/secret and topic-router host tests pass.
+
+**Both channels mirror one thing.**
+- `ota.rflab.io` (#001, Richland Center) and `echo1.rflab.io` (Royal Oaks SNR, Lakeside)
+  both serve the newest GitHub release of sonar-firmware.
+- So publishing build 21 makes it show as "update available" on every Sonar node.
+- Nothing installs it by itself: only an admin pressing Update in Echo (or a typed
+  `ota update`) does.
 
 ### 4. Bench: Sonar #001 only
-- Publish build 21 on the **dev** channel.
-- Echo MANAGE `ota.update` moves #001 from 20 to 21 **over the air** (no USB).
-- Run the full phase 0 checklist on 21. Its settings, keys and probe approval must survive.
-- Cut build 22 and have **21 update itself to 22** over the air. This proves the *new* update
-  code, which is the code every field node will run afterwards. No field node gets 21 until
-  this works.
-- Let it run 24–48 h. Watch MQTT reconnects, heap, and the self-heal reboots upstream
-  added.
+
+Do not press Update on any other Sonar node during this phase.
+
+**Before (USB serial on #001, nothing changed):**
+1. Record `ver`, `get probe.slot`, `get probe.v1`, `get probe.relaytx`, `get probe.max`,
+   `get mqtt1.preset`, `get mqtt2.preset`, the radio settings, the name and neighbour
+   reporting.
+2. In Echo: #001 is approved and admin-capable. A poll through it works.
+
+**20 → 21 over the air:**
+3. Publish v1.19.0.21 (all three boards; manifests in the same release).
+4. In Echo, `ota.check` on #001 must say "update available (new base)".
+5. Press Update in Echo. Watch serial: signature OK, download progress, "write complete",
+   reboot. **No USB involvement.**
+
+**After, on 21:**
+6. `ver` = `v1.19.0.21-observer-sonar-…`. Every value from step 1 is unchanged. Serial
+   shows the `/mqtt_prefs` → `/mqtt.json` migration.
+7. Screen: Sonar home (brand, IP, both MQTT slots, Echo Auth, TX/hr).
+8. Slot 1 = rflab and connected. `ota branch dev` is refused.
+9. `get probe.relaymax` = 240 (default); `get probe.otamax` = 1200 (default).
+10. Through #001 from Echo, each must work: a poll, Ver-Ident, a node CLI command, a clock
+    sync, Find Best Route.
+11. Polls still work after Find Best Route. This needs the phase 2 Echo deployed on Hyperion.
+12. `ota.check` from Echo says "up to date". Serial shows the check task's stack headroom;
+    it needs well over 1 KB free.
+
+**Soak:**
+13. 24–48 h. No unexpected reboots (uptime keeps climbing), MQTT stays up, no crash report,
+    free heap steady.
+
+**21 → 22 over the air:**
+14. Build and publish v1.19.0.22. Press Update. Repeat 6–12 on 22.
+15. This proves the new update code itself. No field node gets 1.19 until it passes.
+
+**Rollback drill (recommended, before any field node):**
+16. Build 1.17.1 at a higher build number from `pre-1.19` and update 22 back to it over
+    the air. The base differs, so it is offered.
+    - Confirm it boots and keeps its probe settings, slot 1 and Wi-Fi.
+    - It reads the old `/mqtt_prefs`, which 1.19 left in place.
+17. Then update forward to 1.19 again.
+18. This turns "we think we can roll back" into a tested path, for nodes that are hours away.
 
 ### 5. LoRa updates through #001
 - A Speed-Run from #001 to a bench target with the new limits in place. Polling through #001
@@ -117,5 +172,9 @@ Decided 2026-12-21: **Echo controls** the limits, and Sonar takes the **full 1.1
 ## Rollback
 - No A/B rollback partition exists, so a bad image means a site visit. That is why phase 4
   requires 21 → 22 to work before any field node.
-- If 21 runs but misbehaves, rebuild 1.17.1 at a higher build number and update back over
+- If 1.19 runs but misbehaves, rebuild 1.17.1 at a higher build number and update back over
   the air. The base differs, so it is always offered.
+- 1.19 moves Wi-Fi/MQTT settings to `/mqtt.json` and leaves `/mqtt_prefs` in place. A
+  rolled-back node comes up with those settings as they were at upgrade time.
+- Probe settings stay in `/prefs.json`. 1.19 adds only letter-only keys there.
+- Step 16 of phase 4 tests this whole path on #001.
