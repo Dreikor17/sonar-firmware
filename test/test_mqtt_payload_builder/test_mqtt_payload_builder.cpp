@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "helpers/CrashReportFormat.h"
 #include "helpers/MQTTPayloadBuilder.h"
 
 namespace {
@@ -34,6 +35,16 @@ static int buildRepresentativePacket(JsonDocument& scratch, const char* directio
       "12:34:56", "18/07/2026", 42, 4, "D", 20, raw,
       10.26f, -87, score, "89ABCDEF01234567", path, path_hops,
       path_hash_size, 64, buffer, buffer_size);
+}
+
+static int buildPacketWithMetrics(JsonDocument& scratch, const char* direction,
+                                 float snr, int rssi, float score,
+                                 char* buffer, size_t buffer_size) {
+  return MQTTPayloadBuilder::buildPacketMessage(
+      scratch, "DEN Repeater", "0123456789ABCDEF", kTimestamp, direction,
+      "12:34:56", "18/07/2026", 42, 4, "D", 20, "A0B1C2D3",
+      snr, rssi, score, "89ABCDEF01234567", nullptr, 0, 0, 64,
+      buffer, buffer_size);
 }
 
 TEST(MQTTPayloadBuilder, MinimalStatusHasExactRequiredContract) {
@@ -81,6 +92,381 @@ TEST(MQTTPayloadBuilder, StatusIncludesRepeatAndEveryRequestedStatistic) {
   EXPECT_EQ(180864, stats["internal_heap"].as<int>());
   EXPECT_EQ(31, stats["packets_sent"].as<int>());
   EXPECT_EQ(47, stats["packets_received"].as<int>());
+  EXPECT_FALSE(stats["heap_min"].is<JsonVariant>());
+  EXPECT_FALSE(stats["reset_reason"].is<JsonVariant>());
+  EXPECT_FALSE(stats["selfheal"].is<JsonVariant>());
+  EXPECT_FALSE(stats["selfheal_n"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, StatusReportsConnectionHealthWhenSupplied) {
+  JsonDocument scratch;
+  char buffer[1024];
+  MQTTConnHealth health;
+  health.slots_up = 2;
+  health.slots_total = 3;
+  health.worst_outage_secs = 18432;
+  health.heap_largest = 16116;
+
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, health);
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  JsonObject stats = parsed["stats"].as<JsonObject>();
+  ASSERT_FALSE(stats.isNull());
+  EXPECT_EQ(2, stats["mqtt_slots_up"].as<int>());
+  EXPECT_EQ(3, stats["mqtt_slots_total"].as<int>());
+  EXPECT_EQ(18432, stats["mqtt_outage_secs"].as<int>());
+  EXPECT_EQ(16116, stats["heap_largest"].as<int>());
+}
+
+TEST(MQTTPayloadBuilder, StatusReportsConnectFailuresAndBreakerOnlyWhenNonZero) {
+  JsonDocument scratch;
+  char buffer[1024];
+  MQTTConnHealth health;
+  health.slots_up = 1;
+  health.slots_total = 3;
+  health.connect_failures = 57;
+  health.slots_breaker = 1;
+
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, health);
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  JsonObject stats = parsed["stats"].as<JsonObject>();
+  EXPECT_EQ(57, stats["mqtt_connect_failures"].as<int>());
+  EXPECT_EQ(1, stats["mqtt_slots_breaker"].as<int>());
+
+  // A healthy board must not carry either key: zero connect failures and zero
+  // tripped breakers are the normal case, and the steady-state payload is
+  // already close to the buffer bound.
+  MQTTConnHealth healthy;
+  healthy.slots_up = 3;
+  healthy.slots_total = 3;
+  healthy.connect_failures = 0;
+  healthy.slots_breaker = 0;
+  ASSERT_GT(MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, healthy), 0);
+  JsonDocument healthy_parsed;
+  ASSERT_FALSE(deserializeJson(healthy_parsed, buffer));
+  JsonObject healthy_stats = healthy_parsed["stats"].as<JsonObject>();
+  EXPECT_FALSE(healthy_stats["mqtt_connect_failures"].is<JsonVariant>());
+  EXPECT_FALSE(healthy_stats["mqtt_slots_breaker"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, StatusReportsResetReasonAndMinimumHeap) {
+  JsonDocument scratch;
+  char buffer[1024];
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, MQTTConnHealth(), 4096, "panic");
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  JsonObject stats = parsed["stats"].as<JsonObject>();
+  ASSERT_FALSE(stats.isNull());
+  EXPECT_EQ(4096, stats["heap_min"].as<int>());
+  EXPECT_STREQ("panic", stats["reset_reason"].as<const char*>());
+
+  // Zero is a real minimum (the heap was exhausted). An empty token is not a reason.
+  ASSERT_GT(MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, MQTTConnHealth(), 0, ""), 0);
+  JsonDocument zero_min;
+  ASSERT_FALSE(deserializeJson(zero_min, buffer));
+  EXPECT_EQ(0, zero_min["stats"]["heap_min"].as<int>());
+  EXPECT_FALSE(zero_min["stats"]["reset_reason"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, StatusReportsSelfHealOnlyWhileTheCountIsNonZero) {
+  JsonDocument scratch;
+  char buffer[1024];
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, MQTTConnHealth(), -1, "sw", nullptr, nullptr, "stop_unproven", 2);
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  JsonObject stats = parsed["stats"].as<JsonObject>();
+  ASSERT_FALSE(stats.isNull());
+  EXPECT_STREQ("sw", stats["reset_reason"].as<const char*>());
+  EXPECT_STREQ("stop_unproven", stats["selfheal"].as<const char*>());
+  EXPECT_EQ(2, stats["selfheal_n"].as<int>());
+
+  // A cleared counter omits both keys, and alone does not create a stats object.
+  ASSERT_GT(MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, MQTTConnHealth(), -1, nullptr, nullptr, nullptr, "none", 0), 0);
+  JsonDocument cleared;
+  ASSERT_FALSE(deserializeJson(cleared, buffer));
+  EXPECT_FALSE(cleared["stats"].is<JsonVariant>());
+}
+
+// Zero counters with nothing else supplied must not create an empty stats object.
+TEST(MQTTPayloadBuilder, StatusOmitsStatsWhenOnlyZeroCountersSupplied) {
+  JsonDocument scratch;
+  char buffer[768];
+  MQTTConnHealth health;
+  health.connect_failures = 0;
+  health.slots_breaker = 0;
+
+  ASSERT_GT(MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, health), 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_FALSE(parsed["stats"].is<JsonVariant>());
+}
+
+// The outage key doubles as the "something is down" flag, so its absence has to be
+// meaningful: a fully healthy board must not emit it.
+TEST(MQTTPayloadBuilder, StatusOmitsOutageKeyWhenEverySlotIsUp) {
+  JsonDocument scratch;
+  char buffer[768];
+  MQTTConnHealth health;
+  health.slots_up = 3;
+  health.slots_total = 3;
+  health.heap_largest = 54260;   // worst_outage_secs left at -1
+
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "firmware", "radio", "client", "online",
+      kTimestamp, buffer, sizeof(buffer), -1, -1, -1, -1, -999,
+      -1, -1, -1, -1, -1, -1, nullptr, health);
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  JsonObject stats = parsed["stats"].as<JsonObject>();
+  ASSERT_FALSE(stats.isNull());
+  EXPECT_EQ(3, stats["mqtt_slots_up"].as<int>());
+  EXPECT_FALSE(stats["mqtt_outage_secs"].is<JsonVariant>());
+}
+
+// serializeComplete() returns 0 and clears the buffer when the payload does not fit,
+// and MQTTBridge publishes only a positive length — so overflowing STATUS_JSON_BUFFER_SIZE
+// silently stops status publication altogether. That is the same class of blindness this
+// field set exists to fix, so the worst realistic payload must fit with margin.
+// Field widths are the real MQTTBridge maxima, not plausible-looking strings:
+//   _origin[32] _device_id[65] _firmware_version[64] _board_model[64]
+// and client_version is snprintf("meshcore/%s", _firmware_version) into char[64].
+// isValidName() rejects [ ] / \ : , ? * but ALLOWS '"', so a node name of 31 quotes
+// is legal and every one escapes to two bytes — that is the true worst case for the
+// only free-text field an operator controls.
+// heap_min shares heap_largest's 8388608 ceiling; the longest reset token is "deepsleep";
+// the longest self-heal token is "client_quarantined" and the count tops out at 255.
+TEST(MQTTPayloadBuilder, WorstCaseStatusWithConnectionHealthFitsProductionBuffer) {
+  constexpr size_t kStatusJsonBufferSize = 1280;  // MQTTBridge::STATUS_JSON_BUFFER_SIZE
+  const std::string origin(31, '"');                 // _origin[32], worst-case escaping
+  const std::string origin_id(64, 'A');              // _device_id[65]
+  const std::string model(63, 'M');                  // _board_model[64]
+  const std::string firmware(63, 'F');               // _firmware_version[64]
+  const std::string client_version(63, 'C');         // char client_version[64]
+  const std::string radio("9999.999999,1000.0,12,8");
+
+  JsonDocument scratch;
+  char buffer[kStatusJsonBufferSize];
+  MQTTConnHealth health;
+  health.slots_up = 0;
+  health.slots_total = 6;              // RUNTIME_MQTT_SLOTS on PSRAM, the widest
+  health.worst_outage_secs = 4294967;  // millis() rollover / 1000, the widest value
+  health.heap_largest = 8388608;
+  health.connect_failures = 2147483647;
+  health.slots_breaker = 6;
+
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, origin.c_str(), origin_id.c_str(), model.c_str(), firmware.c_str(),
+      radio.c_str(), client_version.c_str(), "online", kTimestamp,
+      buffer, sizeof(buffer),
+      4200, 2147483, 2147483647, 6, -128, 2147483, 2147483, 2147483647,
+      8388608, 2147483647, 2147483647,
+      "off", health, 8388608, "deepsleep", nullptr, nullptr, "client_quarantined", 255);
+
+  ASSERT_GT(len, 0) << "worst-case status payload overflowed the " << kStatusJsonBufferSize
+                    << "-byte production buffer; serializeComplete() returns 0 and the "
+                       "bridge publishes only len>0, so ALL status publication would "
+                       "stop silently";
+  EXPECT_LT(static_cast<size_t>(len), kStatusJsonBufferSize - 32)
+      << "less than 32 bytes of headroom left in the status buffer (len=" << len << ")";
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_EQ(8388608, parsed["stats"]["heap_min"].as<int>());
+  EXPECT_STREQ("deepsleep", parsed["stats"]["reset_reason"].as<const char*>());
+  EXPECT_EQ(255, parsed["stats"]["selfheal_n"].as<int>());
+}
+
+// The widest crash fragment the formatter emits into the bridge's 160-byte slot.
+static std::string widestCrashFragment() {
+  CrashRecord r = {};
+  r.arch = CrashRecord::ARCH_XTENSA;
+  r.pc = r.cause = r.vaddr = 0xffffffff;
+  r.bt_depth = CrashRecord::kMaxBacktrace;
+  for (int i = 0; i < CrashRecord::kMaxBacktrace; i++) r.bt[i] = 0x40000000u;
+  r.bt_corrupted = 1;
+  memset(r.task, 'T', 15);
+  strcpy(r.elf_sha, "ffffffff");
+  char buf[CrashReportFormat::kJsonMax];
+  CrashReportFormat::formatJson(&r, buf, sizeof(buf));
+  return buf;
+}
+
+TEST(MQTTPayloadBuilder, StatusCarriesCrashObjectWhenItFits) {
+  const char* crash = "{\"task\":\"loopTask\",\"pc\":\"400d1a2b\",\"exc\":28,"
+                      "\"va\":\"00000010\",\"bt\":\"400d1a2b 400d5678\"}";
+  JsonDocument scratch;
+  char buffer[1024];
+  bool included = false;
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "fw", "radio", "client", "online", kTimestamp,
+      buffer, sizeof(buffer), 4200, 60, -1, -1, -999, -1, -1, -1, -1, -1, -1,
+      "on", MQTTConnHealth(), -1, "panic", crash, &included);
+  ASSERT_GT(len, 0);
+  EXPECT_TRUE(included);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_STREQ("loopTask", parsed["crash"]["task"].as<const char*>());
+  EXPECT_EQ(28, parsed["crash"]["exc"].as<int>());
+  EXPECT_STREQ("panic", parsed["stats"]["reset_reason"].as<const char*>());
+}
+
+TEST(MQTTPayloadBuilder, StatusWithoutCrashLeavesFlagFalse) {
+  JsonDocument scratch;
+  char buffer[1024];
+  bool included = true;
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "node", "id", "model", "fw", "radio", "client", "online", kTimestamp,
+      buffer, sizeof(buffer), -1, -1, -1, -1, -999, -1, -1, -1, -1, -1, -1,
+      nullptr, MQTTConnHealth(), -1, nullptr, "", &included);
+  ASSERT_GT(len, 0);
+  EXPECT_FALSE(included);
+  EXPECT_EQ(std::string::npos, std::string(buffer).find("crash"));
+}
+
+// The crash object adds at most ",\"crash\":" (9) + 159 = 168 bytes. A 1024-byte
+// buffer is short of the field maxima, so the field must be dropped and the rest
+// still published.
+TEST(MQTTPayloadBuilder, WorstCaseStatusDropsCrashInsteadOfOverflowing) {
+  constexpr size_t kStatusJsonBufferSize = 1024;
+  const std::string origin(31, '"');
+  const std::string origin_id(64, 'A');
+  const std::string model(63, 'M');
+  const std::string firmware(63, 'F');
+  const std::string client_version(63, 'C');
+  const std::string crash = widestCrashFragment();
+  ASSERT_GT(crash.size(), 150u);
+  ASSERT_LT(crash.size(), CrashReportFormat::kJsonMax);
+
+  MQTTConnHealth health;
+  health.slots_up = 0;
+  health.slots_total = 6;
+  health.worst_outage_secs = 4294967;
+  health.heap_largest = 8388608;
+  health.connect_failures = 2147483647;
+  health.slots_breaker = 6;
+
+  JsonDocument scratch;
+  char buffer[kStatusJsonBufferSize];
+  bool included = true;
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, origin.c_str(), origin_id.c_str(), model.c_str(), firmware.c_str(),
+      "9999.999999,1000.0,12,8", client_version.c_str(), "online", kTimestamp,
+      buffer, sizeof(buffer),
+      4200, 2147483, 2147483647, 6, -128, 2147483, 2147483, 2147483647,
+      8388608, 2147483647, 2147483647,
+      "off", health, 8388608, "deepsleep", crash.c_str(), &included);
+
+  ASSERT_GT(len, 0) << "status must survive a crash field that does not fit";
+  EXPECT_FALSE(included);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_FALSE(parsed["crash"].is<JsonVariant>());
+  EXPECT_EQ(8388608, parsed["stats"]["heap_min"].as<int>());
+}
+
+// The production status buffer must keep the crash field at the same field maxima.
+// Overflow drops the field and the bridge then never marks the stored dump published.
+TEST(MQTTPayloadBuilder, WorstCaseStatusKeepsWidestCrashInProductionBuffer) {
+  constexpr size_t kStatusJsonBufferSize = 1280;  // MQTTBridge::STATUS_JSON_BUFFER_SIZE
+  const std::string origin(31, '"');
+  const std::string origin_id(64, 'A');
+  const std::string model(63, 'M');
+  const std::string firmware(63, 'F');
+  const std::string client_version(63, 'C');
+  const std::string radio("9999.999999,1000.0,12,8");
+  const std::string crash = widestCrashFragment();
+  ASSERT_LT(crash.size(), CrashReportFormat::kJsonMax);
+
+  MQTTConnHealth health;
+  health.slots_up = 0;
+  health.slots_total = 6;
+  health.worst_outage_secs = 4294967;
+  health.heap_largest = 8388608;
+  health.connect_failures = 2147483647;
+  health.slots_breaker = 6;
+
+  JsonDocument scratch;
+  char buffer[kStatusJsonBufferSize];
+  bool included = false;
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, origin.c_str(), origin_id.c_str(), model.c_str(), firmware.c_str(),
+      radio.c_str(), client_version.c_str(), "online", kTimestamp,
+      buffer, sizeof(buffer),
+      4200, 2147483, 2147483647, 6, -128, 2147483, 2147483, 2147483647,
+      8388608, 2147483647, 2147483647,
+      "off", health, 8388608, "deepsleep", crash.c_str(), &included,
+      "client_quarantined", 255);
+
+  ASSERT_GT(len, 0) << "worst-case status plus crash overflowed the "
+                    << kStatusJsonBufferSize << "-byte production buffer";
+  EXPECT_TRUE(included) << "len=" << len;
+  EXPECT_LT(static_cast<size_t>(len), kStatusJsonBufferSize - 32)
+      << "less than 32 bytes of headroom left (len=" << len << ")";
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_TRUE(parsed["crash"].is<JsonObject>());
+  EXPECT_STREQ("TTTTTTTTTTTTTTT", parsed["crash"]["task"].as<const char*>());
+  EXPECT_EQ(8388608, parsed["stats"]["heap_min"].as<int>());
+}
+
+// A realistic node (ordinary name and versions, full health block) keeps the widest crash object.
+TEST(MQTTPayloadBuilder, RealisticStatusKeepsWidestCrash) {
+  const std::string crash = widestCrashFragment();
+  MQTTConnHealth health;
+  health.slots_up = 2;
+  health.slots_total = 3;
+  health.worst_outage_secs = 86400;
+  health.heap_largest = 31732;
+  health.connect_failures = 12;
+  health.slots_breaker = 1;
+
+  JsonDocument scratch;
+  char buffer[1024];
+  bool included = false;
+  int len = MQTTPayloadBuilder::buildStatusMessage(
+      scratch, "DEN Repeater North", "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+      "Heltec V3", "v1.18.0.9-abcdef1", "910.525000,62.5,7,5", "meshcore/v1.18.0.9-abcdef1",
+      "online", kTimestamp, buffer, sizeof(buffer),
+      4120, 2147483, 0, 3, -112, 123456, 654321, 9999, 61234, 123456, 654321,
+      "on", health, 41000, "panic", crash.c_str(), &included);
+  ASSERT_GT(len, 0);
+  EXPECT_TRUE(included) << "len=" << len;
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_TRUE(parsed["crash"]["bt"].is<const char*>());
 }
 
 TEST(MQTTPayloadBuilder, StatusOmissionSentinelsRemainOmitted) {
@@ -166,6 +552,72 @@ TEST(MQTTPayloadBuilder, RxPacketOmitsUnknownNanScore) {
   ASSERT_FALSE(deserializeJson(parsed, buffer));
   EXPECT_TRUE(parsed["SNR"].is<const char*>());
   EXPECT_TRUE(parsed["RSSI"].is<const char*>());
+  EXPECT_FALSE(parsed["score"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, RxPacketOmitsUnknownSnrAndRssi) {
+  JsonDocument scratch;
+  char buffer[2048];
+  int len = buildPacketWithMetrics(
+      scratch, "rx", NAN, MQTT_RSSI_UNKNOWN, NAN, buffer, sizeof(buffer));
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_FALSE(parsed["SNR"].is<JsonVariant>());
+  EXPECT_FALSE(parsed["RSSI"].is<JsonVariant>());
+  EXPECT_FALSE(parsed["score"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, RxPacketFormatsRealSnrAndRssi) {
+  JsonDocument scratch;
+  char buffer[2048];
+  int len = buildPacketWithMetrics(
+      scratch, "rx", 7.25f, -93, NAN, buffer, sizeof(buffer));
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_STREQ("7.2", parsed["SNR"].as<const char*>());
+  EXPECT_STREQ("-93", parsed["RSSI"].as<const char*>());
+  EXPECT_FALSE(parsed["score"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, RxPacketOmitsOnlyUnknownMetric) {
+  // SNR unknown, RSSI real: only the SNR key is omitted.
+  JsonDocument scratch;
+  char buffer[2048];
+  int len = buildPacketWithMetrics(
+      scratch, "rx", NAN, -93, NAN, buffer, sizeof(buffer));
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_FALSE(parsed["SNR"].is<JsonVariant>());
+  EXPECT_STREQ("-93", parsed["RSSI"].as<const char*>());
+
+  // RSSI unknown, SNR real: only the RSSI key is omitted.
+  len = buildPacketWithMetrics(
+      scratch, "rx", 7.25f, MQTT_RSSI_UNKNOWN, NAN, buffer, sizeof(buffer));
+
+  ASSERT_GT(len, 0);
+  parsed.clear();
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_STREQ("7.2", parsed["SNR"].as<const char*>());
+  EXPECT_FALSE(parsed["RSSI"].is<JsonVariant>());
+}
+
+TEST(MQTTPayloadBuilder, TxPacketOmitsSnrRssiAndScoreWithRealValues) {
+  JsonDocument scratch;
+  char buffer[2048];
+  int len = buildPacketWithMetrics(
+      scratch, "tx", 7.25f, -93, 0.5f, buffer, sizeof(buffer));
+
+  ASSERT_GT(len, 0);
+  JsonDocument parsed;
+  ASSERT_FALSE(deserializeJson(parsed, buffer));
+  EXPECT_FALSE(parsed["SNR"].is<JsonVariant>());
+  EXPECT_FALSE(parsed["RSSI"].is<JsonVariant>());
   EXPECT_FALSE(parsed["score"].is<JsonVariant>());
 }
 

@@ -3,7 +3,7 @@
 #include <Arduino.h>   // needed for PlatformIO
 #include <Mesh.h>
 
-#if defined(NRF52_PLATFORM)
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   #include <InternalFileSystem.h>
 #elif defined(RP2040_PLATFORM)
   #include <LittleFS.h>
@@ -15,12 +15,17 @@
 #include <helpers/StaticPoolPacketManager.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/IdentityStore.h>
+#ifdef DISPLAY_ACTIVITY_DASHBOARD
+#include <helpers/RadioActivityWindow.h>
+#endif
+
 #include <helpers/AdvertDataHelpers.h>
 #include <helpers/AlertReporter.h>
 #include <helpers/TxtDataHelpers.h>
 #include <helpers/CommonCLI.h>
 #include <helpers/StatsFormatHelper.h>
 #include <helpers/ClientACL.h>
+#include <helpers/ReplyEchoGuard.h>
 #include <helpers/RegionMap.h>
 #include <helpers/RoutingPolicy.h>
 #include <RTClib.h>
@@ -28,6 +33,7 @@
 
 #ifdef WITH_MQTT_BRIDGE
 #include "helpers/bridges/MQTTBridge.h"
+#include "helpers/bridges/ObserverBridgeControl.h"
 #define WITH_BRIDGE
 #include "helpers/esp32/WebConfigServer.h"   // defines WITH_WEBCONFIG on ESP32
 #endif
@@ -39,11 +45,11 @@
 /* ------------------------------ Config -------------------------------- */
 
 #ifndef FIRMWARE_BUILD_DATE
-  #define FIRMWARE_BUILD_DATE   "14 Aug 2026"
+  #define FIRMWARE_BUILD_DATE   "3 Dec 2026"
 #endif
 
 #ifndef FIRMWARE_VERSION
-  #define FIRMWARE_VERSION   "v1.17.1"
+  #define FIRMWARE_VERSION   "v1.19.0"
 #endif
 
 #ifndef LORA_FREQ
@@ -88,8 +94,6 @@
   #define TXT_ACK_DELAY     200
 #endif
 
-#define FIRMWARE_ROLE "room_server"
-
 #define PACKET_LOG_FILE  "/packet_log"
 
 #define MAX_POST_TEXT_LEN    (160-9)
@@ -117,11 +121,15 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
   uint64_t uptime_millis;
   unsigned long next_local_advert, next_flood_advert;
   bool _logging;
+#ifdef DISPLAY_ACTIVITY_DASHBOARD
+  RadioActivityWindow _activity;   // rolling RF receive window, for the TFT dashboard
+#endif
   bool region_load_active;
   NodePrefs _prefs;
   TransportKeyStore key_store;
   RegionMap region_map, temp_map;
   ClientACL acl;
+  ReplyEchoGuard _reply_echo;
   CommonCLI _cli;
   unsigned long dirty_contacts_expiry;
   uint8_t reply_data[MAX_PACKET_PAYLOAD];
@@ -136,6 +144,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
   TransportKey default_scope;
   unsigned long set_radio_at, revert_radio_at;
   unsigned long _ota_update_at = 0;  // deferred `ota update` fire time (0 = none scheduled)
+  uint8_t _ota_update_channel = 0;   // channel `ota update` checked; a later `ota branch` cannot retarget it
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
@@ -171,6 +180,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
   bool neighbor_discover_active;
   bool neighbor_table_refresh_active;
   bool neighbor_table_refresh_periodic;
+  bool neighbor_discover_periodic;       // scope pass came from the periodic cycle
   unsigned long neighbor_discover_until;
   mesh::Packet* neighbor_discover_request;
   unsigned long next_neighbors_publish;
@@ -186,9 +196,11 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
   bool completeNeighborDiscoverEntry();
   void resetNeighborDiscoverJsonBudget();
   bool neighborDiscoverReady(char* reply);
-  bool startNeighborDiscover(char* reply);
+  bool startNeighborDiscover(char* reply, bool periodic);
   void loopNeighborDiscover();
   void finishNeighborDiscover();
+  void clearNeighborDiscoverState();
+  void abortNeighborDiscover();
   bool handleNeighborDiscoverResponse(int overlay_idx, const uint8_t* data, size_t len);
   void touchNeighbourHeard(const mesh::Identity& id, uint32_t heard_timestamp);
   void getLocalScopes(char* buf, size_t len);
@@ -198,6 +210,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
 #endif
 #ifdef WITH_MQTT_BRIDGE
   MQTTBridge* bridge;
+  ObserverBridgeControl<MQTTBridge> _bridge_ctl;
 #endif
 #ifdef WITH_SNMP
   MeshSNMPAgent _snmp_agent;
@@ -207,9 +220,6 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks
 #endif
 #ifdef WITH_WEBCONFIG
   WebConfigServer* _webconfig = NULL;  // heap-allocated while running, freed on stop
-  bool _wc_batch_active = false;       // coalesce bridge restarts during a config batch
-  bool _wc_restart_pending = false;
-  uint8_t _wc_slot_restart_mask = 0;
 #endif
 
   void addPost(ClientInfo* client, const char* postData);
@@ -266,29 +276,62 @@ protected:
 
 #if ENV_INCLUDE_GPS == 1
   void applyGpsPrefs() {
-    sensors.setSettingValue("gps", _prefs.gps_enabled?"1":"0");
+    if (sensors.getSettingByKey("gps_interval") != nullptr) {
+      // gps_interval was introduced only for EnvironmentSensorManager
+      // and has little interest ... kept only as a legacy
+      char interval[11];
+      snprintf(interval, sizeof(interval), "%lu", (unsigned long)_prefs.gps_interval);
+      sensors.setSettingValue("gps_interval", interval);
+    }
+    _prefs.getGpsPrefs()->apply(sensors);
   }
 #endif
 
   void sendFloodReply(mesh::Packet* packet, unsigned long delay_millis, uint8_t path_hash_size);
 
+  // Build the DHCP hostname from the current node name and hand it to the
+  // link. Only automatic links carry one: a plain Wi-Fi observer keeps the
+  // framework default, and changing that for the existing fleet is a separate
+  // decision.
+  void applyNetworkHostname(const char* when);
+
 public:
   MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables);
 
   void begin(FILESYSTEM* fs);
+
+  // CommonCLICallbacks: `set name` has just rewritten node_name.
+  void onNodeNameChanged() override {
+#if defined(WITH_MQTT_BRIDGE) && defined(ESP_PLATFORM)
+    applyNetworkHostname(" (renamed)");
+#endif
+  }
   void addSystemPost(const char* postData);
 
   const char* getFirmwareVer() override { return FIRMWARE_VERSION; }
   const char* getBuildDate() override { return FIRMWARE_BUILD_DATE; }
-  const char* getRole() override { return FIRMWARE_ROLE; }
+  const char* getRole() override { return "room_server"; }
   const char* getNodeName() { return _prefs.node_name; }
   NodePrefs* getNodePrefs() {
     return &_prefs;
   }
 
+#ifdef DISPLAY_ACTIVITY_DASHBOARD
+  RadioActivityWindow* getActivityWindow() { return &_activity; }
+#endif
+
+#ifdef WITH_MQTT_BRIDGE
+  MQTTPrefs* getObserverPrefs() { return _cli.getObserverPrefs(); }
+#endif
+
   void savePrefs() override {
     _cli.savePrefs(_fs);
   }
+#ifdef WITH_MQTT_BRIDGE
+  bool saveObserverPrefs() override {
+    return _cli.saveObserverPrefs(_fs);
+  }
+#endif
 
   void sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis, uint8_t path_hash_size);
 
@@ -335,83 +378,22 @@ public:
   void loop();
 
 #if defined(WITH_BRIDGE)
-  void setBridgeState(bool enable) override {
-    if (!bridge) {
-#ifdef WITH_MQTT_BRIDGE
-      bridge = new MQTTBridge(&_prefs, _cli.getObserverPrefs(), _mgr, getRTCClock(), &self_id);
-#endif
-      if (!bridge) return;
-    }
-    if (enable == bridge->isRunning()) return;
-    if (enable)
-    {
-      char device_id[65];
-      mesh::LocalIdentity self_id = getSelfId();
-      mesh::Utils::toHex(device_id, self_id.pub_key, PUB_KEY_SIZE);
-      bridge->setDeviceID(device_id);
-      bridge->setFirmwareVersion(getFirmwareVer());
-      bridge->setBoardModel(_cli.getBoard()->getManufacturerName());
-      bridge->setBuildDate(getBuildDate());
-#ifdef WITH_MQTT_BRIDGE
-      bridge->setStatsSources(this, _radio, _cli.getBoard(), _ms);
-#ifdef WITH_SNMP
-      if (_cli.getObserverPrefs()->snmp_enabled) {
-        _snmp_agent.setNodeName(_prefs.node_name);
-        _snmp_agent.setFirmwareVersion(getFirmwareVer());
-        bridge->setSNMPAgent(&_snmp_agent);
-      }
-#endif
-#endif
-      bridge->begin();
-#ifdef WITH_MQTT_BRIDGE
-      _alerter.setBridge(bridge);
-#endif
-    }
-    else
-    {
-      bridge->end();
-#ifdef WITH_MQTT_BRIDGE
-      _alerter.setBridge(nullptr);
-#endif
-    }
-  }
+  void setBridgeState(bool enable) override { _bridge_ctl.setState(*this, bridge, enable); }
+  void restartBridge() override { _bridge_ctl.restart(*this, bridge); }
+  void restartBridgeSlot(int slot) override { _bridge_ctl.restartSlot(*this, bridge, slot); }
 
-  void restartBridge() override {
-    if (!bridge || !bridge->isRunning()) return;
-#ifdef WITH_WEBCONFIG
-    if (_wc_batch_active) {   // coalesced: applied once in onConfigBatchEnd()
-      _wc_restart_pending = true;
-      return;
-    }
-#endif
-    bridge->end();
-    char device_id[65];
-    mesh::LocalIdentity self_id = getSelfId();
-    mesh::Utils::toHex(device_id, self_id.pub_key, PUB_KEY_SIZE);
-    bridge->setDeviceID(device_id);
-    bridge->setFirmwareVersion(getFirmwareVer());
-    bridge->setBoardModel(_cli.getBoard()->getManufacturerName());
-    bridge->setBuildDate(getBuildDate());
-#ifdef WITH_MQTT_BRIDGE
-    bridge->setStatsSources(this, _radio, _cli.getBoard(), _ms);
-#endif
-    bridge->begin();
+  // ObserverBridgeControl hooks
+  MQTTBridge* newBridge() { return new MQTTBridge(&_prefs, _cli.getObserverPrefs(), _mgr, getRTCClock(), &self_id); }
+  void prepareBridgeStart(MQTTBridge* b, bool restart);
+  void setAlertBridge(MQTTBridge* b) { _alerter.setBridge(b); }
+  bool flashFromManifest(char* reply);
+  bool isDeferredOtaUpdatePending() override { return _bridge_ctl.otaPending(_ota_update_at); }
+  void rebootForSelfHeal() { _cli.getBoard()->reboot(); }
+  bool isOtaInProgress() {
+    return _ota_update_at != 0 || _cli.getBoard()->isOTAPortalOpen() ||
+           _cli.getBoard()->isOTAUpdateInProgress();
   }
-
-  void restartBridgeSlot(int slot) override {
-#ifdef WITH_MQTT_BRIDGE
-    if (!bridge || !bridge->isRunning()) return;
-#ifdef WITH_WEBCONFIG
-    if (_wc_batch_active && slot >= 0 && slot < 8) {
-      _wc_slot_restart_mask |= (uint8_t)(1u << slot);
-      return;
-    }
-#endif
-    bridge->setSlotPreset(slot, _cli.getObserverPrefs()->mqtt_slot_preset[slot]);
-#else
-    (void)slot;
-#endif
-  }
+  void otaAlert(const char*) {}   // this role sends no OTA milestone alerts
 
 #if defined(WITH_MQTT_BRIDGE)
   // Pump already-queued mesh traffic before OTA blocks the loop and reboots.
@@ -433,6 +415,7 @@ public:
   bool beginDeferredOtaUpdate() override {
     _ota_update_at = millis() + 2500;
     if (_ota_update_at == 0) _ota_update_at = 1;  // 0 means "none"
+    _ota_update_channel = _prefs.ota_channel;
     return true;
   }
 
@@ -471,12 +454,17 @@ public:
   void rebootNow() override {
     _cli.getBoard()->reboot();
   }
-  void onConfigBatchStart() override {
-    _wc_batch_active = true;
-    _wc_restart_pending = false;
-    _wc_slot_restart_mask = 0;
+  void onConfigBatchStart() override { _bridge_ctl.beginConfigBatch(); }
+  void onConfigBatchEnd() override { _bridge_ctl.endConfigBatch(*this, bridge, RUNTIME_MQTT_SLOTS); }
+  bool onInitialSetupComplete() override {
+    // The password command does not report its save; make it durable first.
+    if (!_cli.savePrefs(_fs)) return false;
+    MQTTPrefs* obs = _cli.getObserverPrefs();
+    obs->network_setup_complete = 1;
+    if (_cli.saveObserverPrefs(_fs)) return true;
+    obs->network_setup_complete = 0;
+    return false;
   }
-  void onConfigBatchEnd() override;
   void buildStatsJson(char* buf, size_t buf_size) override;
 #endif
 };

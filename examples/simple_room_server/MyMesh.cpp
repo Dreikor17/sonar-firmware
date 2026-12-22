@@ -1,8 +1,17 @@
 #include "MyMesh.h"
+#include <helpers/UTF8Helpers.h>
 #include <algorithm>
+#include <climits>
 #include <helpers/RxReservePacketManager.h>
+#include <helpers/NetworkLink.h>
+#include <helpers/NetworkHostname.h>
+#if defined(ESP_PLATFORM)
+#include <WiFi.h>
+#endif
+#include <helpers/OtaChannel.h>
 #if defined(WITH_MQTT_NEIGHBORS)
 #include <helpers/MQTTConnectionPolicy.h>  // kSyncedClockEpoch
+#include <helpers/MQTTNeighborsPolicy.h>
 #endif
 
 #define ANON_REQ_TYPE_REGIONS       0x01   // client side of the anon-regions scope query (neighbors feature)
@@ -25,10 +34,6 @@
 #define REQ_TYPE_GET_ACCESS_LIST    0x05
 
 #define RESP_SERVER_LOGIN_OK        0 // response to ANON_REQ
-
-// Best-effort bound for the queued CLI reply before OTA blocks the loop and
-// reboots.  Do not let a busy or duty-limited channel stall the update forever.
-#define OTA_TX_DRAIN_TIMEOUT_MS     5000
 
 #define LAZY_CONTACTS_WRITE_DELAY    5000
 
@@ -150,7 +155,7 @@ mesh::Packet *MyMesh::createSelfAdvert() {
 }
 
 File MyMesh::openAppend(const char *fname) {
-#if defined(NRF52_PLATFORM)
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   return _fs->open(fname, FILE_O_WRITE);
 #elif defined(RP2040_PLATFORM)
   return _fs->open(fname, "a");
@@ -181,8 +186,8 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     stats.n_recv_direct = getNumRecvDirect();
     stats.err_events = _err_flags;
     stats.last_snr = (int16_t)(radio_driver.getLastSNR() * 4);
-    stats.n_direct_dups = ((SimpleMeshTables *)getTables())->getNumDirectDups();
-    stats.n_flood_dups = ((SimpleMeshTables *)getTables())->getNumFloodDups();
+    stats.n_direct_dups = std::min<uint32_t>(((SimpleMeshTables *)getTables())->getNumDirectDups(), 0xFFFF);
+    stats.n_flood_dups = std::min<uint32_t>(((SimpleMeshTables *)getTables())->getNumFloodDups(), 0xFFFF);
     stats.n_posted = _num_posted;
     stats.n_post_push = _num_post_pushes;
 
@@ -246,6 +251,11 @@ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
 }
 
 void MyMesh::logRx(mesh::Packet *pkt, int len, float score) {
+#ifdef DISPLAY_ACTIVITY_DASHBOARD
+  // Valid parsed RF packet: the only event the dashboard's window counts.
+  _activity.recordPacket(millis(), (uint16_t)len, _radio->getEstAirtimeFor(len),
+                         (int8_t)(pkt->getSNR() * 4.0f), (int16_t)_radio->getLastRSSI());
+#endif
 #ifdef WITH_MQTT_BRIDGE
   // MQTT bridge: always feed RX packets — bridge decides based on mqtt.rx setting
   if (_prefs.bridge_enabled && bridge) bridge->onPacketReceived(pkt);
@@ -411,6 +421,8 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
       }
 
       client = acl.putClient(sender, 0);  // add to known clients (if not already known)
+      if (client == NULL) return;
+
       if (sender_timestamp <= client->last_timestamp) {
         MESH_DEBUG_PRINTLN("possible replay attack!");
         return;
@@ -422,13 +434,13 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
       client->extra.room.pending_ack = 0;
       client->extra.room.push_failures = 0;
 
-      client->last_activity = getRTCClock()->getCurrentTime();
       client->permissions &= ~0x03;
       client->permissions |= perm;
       memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
 
       dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
     }
+    client->last_activity = getRTCClock()->getCurrentTime();
 
     if (packet->isRouteFlood()) {
       client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
@@ -544,8 +556,13 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
     memcpy(&sender_timestamp, data, 4); // timestamp (by sender's RTC clock - which could be wrong)
     uint8_t flags = (data[4] >> 2);        // message attempt number, and other flags
 
-    if (!(flags == TXT_TYPE_PLAIN || flags == TXT_TYPE_CLI_DATA)) {
+    if (!(flags == TXT_TYPE_PLAIN || flags == TXT_TYPE_CLI_DATA || flags == TXT_TYPE_CLI_COMMAND)) {
       MESH_DEBUG_PRINTLN("onPeerDataRecv: unsupported command flags received: flags=%02x", (uint32_t)flags);
+    } else if (!mesh::isValidUtf8TextAndPadding(&data[5], len - 5)) {
+      MESH_DEBUG_PRINTLN("onPeerDataRecv: invalid text payload! (id prefix: %02X:%02X)", client->id.pub_key[0], client->id.pub_key[1]);
+      _err_flags |= ERR_EVENT_DIAG1;   // report in next Get Stats
+    } else if (_reply_echo.matches(data, 5 + strnlen((const char *)&data[5], len - 5))) {
+      MESH_DEBUG_PRINTLN("onPeerDataRecv: text is our own CLI reply");
     } else if (sender_timestamp >= client->last_timestamp) { // prevent replay attacks, but send Acks for retries
       bool is_retry = (sender_timestamp == client->last_timestamp);
       client->last_timestamp = sender_timestamp;
@@ -562,9 +579,10 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
       mesh::Utils::sha256((uint8_t *)&ack_hash, 4, data, 5 + strlen((char *)&data[5]), client->id.pub_key,
                           PUB_KEY_SIZE);
 
-      uint8_t temp[166];
+      // 5-byte datagram header + 3-byte reflected CLI prefix + 160-byte reply text + NUL
+      uint8_t temp[169];
       bool send_ack;
-      if (flags == TXT_TYPE_CLI_DATA) {
+      if (flags == TXT_TYPE_CLI_DATA || flags == TXT_TYPE_CLI_COMMAND) {
         if (client->isAdmin()) {
           if (is_retry) {
             temp[5] = 0; // no reply
@@ -619,6 +637,7 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
           now++;
         }
         memcpy(temp, &now, 4); // mostly an extra blob to help make packet_hash unique
+        _reply_echo.note(temp, 5 + text_len);
 
         // calc expected ACK reply
         // mesh::Utils::sha256((uint8_t *)&expected_ack_crc, 4, temp, 5 + text_len, self_id.pub_key,
@@ -639,10 +658,10 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
   } else if (type == PAYLOAD_TYPE_REQ && len >= 5) {
     uint32_t sender_timestamp;
     memcpy(&sender_timestamp, data, 4); // timestamp (by sender's RTC clock - which could be wrong)
-    if (sender_timestamp < client->last_timestamp) { // prevent replay attacks
+    if (sender_timestamp < client->last_req_timestamp) { // prevent replay attacks
       MESH_DEBUG_PRINTLN("onPeerDataRecv: possible replay attack detected");
     } else {
-      client->last_timestamp = sender_timestamp;
+      client->last_req_timestamp = sender_timestamp;
 
       uint32_t now = getRTCClock()->getCurrentTime();
       client->last_activity = now; // <-- THIS will keep client connection alive
@@ -891,7 +910,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _prefs.radio_fem_txgain = 0;
 
   // Observer defaults (alert.*, etc.) moved to applyMQTTDefaults() — they live
-  // in /mqtt_prefs now, not NodePrefs.
+  // in /mqtt.json now, not NodePrefs.
 
   // bridge defaults (same as repeater)
   _prefs.bridge_enabled = 1;    // enabled
@@ -900,7 +919,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   _prefs.bridge_baud = 115200;  // baud rate
   _prefs.bridge_channel = 1;    // channel 1
 
-  // MQTT/WiFi/timezone defaults live in /mqtt_prefs now (see applyMQTTDefaults).
+  // MQTT/WiFi/timezone defaults live in /mqtt.json now (see applyMQTTDefaults).
 
   next_post_idx = 0;
   next_client_idx = 0;
@@ -920,6 +939,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   neighbor_discover_active = false;
   neighbor_table_refresh_active = false;
   neighbor_table_refresh_periodic = false;
+  neighbor_discover_periodic = false;
   neighbor_discover_until = 0;
   neighbor_discover_request = NULL;
   next_neighbors_publish = 0;
@@ -932,11 +952,77 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   memset(default_scope.key, 0, sizeof(default_scope.key));
 }
 
+#if defined(WITH_MQTT_BRIDGE) && defined(ESP_PLATFORM)
+// Only an automatic link carries a hostname today (see the header note). The
+// value reaches DHCP when the link next starts or reconnects: IDF 4.4 states
+// plainly that a hostname changed after the interface is up "would only be
+// reflected once the interface restarts/reconnects", and Arduino 2.x's
+// WiFi.setHostname() does not even touch a running netif — it writes a static
+// string the netif reads at bring-up. So this cannot rename a live lease, and
+// deliberately does not bounce the link to force one: dropping an observer's
+// route mid-operation costs every MQTT slot a reconnect, which is not a
+// reasonable price for a cosmetic rename.
+void MyMesh::applyNetworkHostname(const char* when) {
+  NetworkLink& link = activeNetworkLink();
+  if (!link.isAutomatic()) return;
+  char network_hostname[NetworkHostname::kBufferSize];
+  NetworkHostname::build(network_hostname, sizeof(network_hostname),
+                         _prefs.node_name, self_id.pub_key, PUB_KEY_SIZE);
+  link.setHostname(network_hostname);
+  Serial.printf("Network: hostname %s%s\n", network_hostname, when);
+}
+#endif
+
+#ifdef WITH_MQTT_BRIDGE
+// Bridge metadata applied before every begin(); SNMP is attached on a start, not a restart.
+void MyMesh::prepareBridgeStart(MQTTBridge* b, bool restart) {
+  char device_id[65];
+  mesh::Utils::toHex(device_id, self_id.pub_key, PUB_KEY_SIZE);
+  MESH_DEBUG_PRINTLN("Setting device ID: %s", device_id);
+  b->setDeviceID(device_id);
+  b->setFirmwareVersion(getFirmwareVer());
+  b->setBoardModel(_cli.getBoard()->getManufacturerName());
+  b->setBuildDate(getBuildDate());
+  b->setStatsSources(this, _radio, _cli.getBoard(), _ms);
+#ifdef WITH_SNMP
+  if (!restart && _cli.getObserverPrefs()->snmp_enabled) {
+    _snmp_agent.setNodeName(_prefs.node_name);
+    _snmp_agent.setFirmwareVersion(getFirmwareVer());
+    b->setSNMPAgent(&_snmp_agent);
+  }
+#else
+  (void)restart;
+#endif
+}
+
+bool MyMesh::flashFromManifest(char* reply) {
+  return _cli.getBoard()->otaFromManifest(ota_resolve_base(_ota_update_channel), getFirmwareVer(), false, reply);
+}
+#endif
+
 void MyMesh::begin(FILESYSTEM *fs) {
   mesh::Mesh::begin();
   _fs = fs;
   // load persisted prefs
   _cli.loadPrefs(_fs);
+
+#if defined(WITH_MQTT_BRIDGE) && defined(ESP_PLATFORM)
+  NetworkLink& boot_network = activeNetworkLink();
+  // Retained before any Wi-Fi start, so the first association is capped too.
+  boot_network.setWifiTxPower(_cli.getObserverPrefs()->wifi_tx_power);
+  if (boot_network.isAutomatic()) {
+    applyNetworkHostname("");
+    MQTTPrefs* obs = _cli.getObserverPrefs();
+    Serial.printf("Network: probing Ethernet for up to %lums\n",
+                  (unsigned long)NETWORK_ETHERNET_BOOT_WAIT_MS);
+    const uint32_t ethernet_probe_started_at = millis();
+    boot_network.bootstrap(obs->wifi_ssid, obs->wifi_password,
+                           NETWORK_ETHERNET_BOOT_WAIT_MS);
+    Serial.printf("Network: selected %s (%s) after %lums\n",
+                  boot_network.mediumName(), boot_network.statusName(),
+                  (unsigned long)(millis() - ethernet_probe_started_at));
+  }
+#endif
 
   acl.load(_fs, self_id);
   region_map.load(_fs);
@@ -964,8 +1050,7 @@ void MyMesh::begin(FILESYSTEM *fs) {
   radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
   radio_driver.setTxPower(_prefs.tx_power_dbm);
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
-  board.setLoRaFemLnaEnabled(_prefs.radio_fem_rxgain);   // LoRa FEM LNA (FEM boards only)
-  board.setLoRaFemPaGainEnabled(_prefs.radio_fem_txgain);
+  board.attachDynamicPrefs(_prefs.getCustom());
 
   updateAdvertTimer();
   updateFloodAdvertTimer();
@@ -976,32 +1061,8 @@ void MyMesh::begin(FILESYSTEM *fs) {
   applyGpsPrefs();
 #endif
 #ifdef WITH_MQTT_BRIDGE
-  if (_prefs.bridge_enabled) {
-    // Defer construction to avoid static init crashes on ESP32 classic
-    bridge = new MQTTBridge(&_prefs, _cli.getObserverPrefs(), _mgr, getRTCClock(), &self_id);
-    if (bridge) {
-      // Set device public key for MQTT topics
-      char device_id[65];
-      mesh::LocalIdentity self_id = getSelfId();
-      mesh::Utils::toHex(device_id, self_id.pub_key, PUB_KEY_SIZE);
-      MESH_DEBUG_PRINTLN("Setting device ID: %s", device_id);
-      bridge->setDeviceID(device_id);
-
-      // Set firmware version
-      bridge->setFirmwareVersion(getFirmwareVer());
-
-      // Set board model
-      bridge->setBoardModel(_cli.getBoard()->getManufacturerName());
-
-      // Set build date
-      bridge->setBuildDate(getBuildDate());
-
-      // Set stats sources for automatic stats collection
-      bridge->setStatsSources(this, _radio, _cli.getBoard(), _ms);
-
-      bridge->begin();
-    }
-  }
+  // Constructed here, not statically, to avoid static init crashes on ESP32 classic
+  if (_prefs.bridge_enabled) setBridgeState(true);
 #endif
 
   // Wire fault-alert reporter. begin() is safe regardless of bridge state.
@@ -1014,9 +1075,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
 #endif
 
 #if defined(WITH_WEBCONFIG) && !defined(WEBCONFIG_NO_AUTO_AP)
-  // First-boot setup portal: raised only when no WiFi has ever been configured,
-  // so an OTA onto a deployed (configured) node can never open an AP.
-  if (_cli.getObserverPrefs()->wifi_ssid[0] == 0) {
+  // Existing Wi-Fi installs are complete by virtue of their stored SSID. An
+  // Ethernet-only install uses the explicit completion marker instead.
+  if (!mqttNetworkSetupComplete(_cli.getObserverPrefs())) {
     char wc_reply[160];
     startWebConfig(false, wc_reply);
     Serial.println(wc_reply);
@@ -1085,7 +1146,7 @@ void MyMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, 
 }
 
 bool MyMesh::formatFileSystem() {
-#if defined(NRF52_PLATFORM)
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   return InternalFS.format();
 #elif defined(RP2040_PLATFORM)
   return LittleFS.format();
@@ -1277,15 +1338,18 @@ bool MyMesh::startWebConfig(bool force_ap, char* reply) {
   }
   if (force_ap) {
     // The setup AP owns WiFi outright; refuse while the bridge holds the STA.
-    if (bridge && bridge->isRunning()) {
+    if (bridge && bridge->isRunning() &&
+        activeNetworkLink().medium() != NetworkMedium::Ethernet) {
       strcpy(reply, "Err: MQTT bridge is running - 'set bridge off' first");
       return true;
     }
     _webconfig->startSetupMode(reply);
-  } else if (_cli.getObserverPrefs()->wifi_ssid[0] == 0) {
-    _webconfig->startSetupMode(reply);   // unconfigured: same portal as first boot
+  } else if (activeNetworkLink().isConnected()) {
+    _webconfig->startLanMode(!mqttNetworkSetupComplete(_cli.getObserverPrefs()), reply);
+  } else if (!mqttNetworkSetupComplete(_cli.getObserverPrefs())) {
+    _webconfig->startSetupMode(reply);
   } else {
-    _webconfig->startLanMode(reply);     // reports "WiFi not connected" if down
+    strcpy(reply, "Err: selected network not connected");
   }
   return true;
 }
@@ -1300,32 +1364,21 @@ bool MyMesh::stopWebConfig(char* reply) {
   return true;
 }
 
-void MyMesh::onConfigBatchEnd() {
-  _wc_batch_active = false;
-  if (_wc_restart_pending) {
-    // A full restart re-applies every slot config; drop the per-slot requests.
-    _wc_restart_pending = false;
-    _wc_slot_restart_mask = 0;
-    restartBridge();
-  } else if (_wc_slot_restart_mask) {
-    uint8_t mask = _wc_slot_restart_mask;
-    _wc_slot_restart_mask = 0;
-    for (int i = 0; i < RUNTIME_MQTT_SLOTS; i++) {
-      if (mask & (1u << i)) restartBridgeSlot(i);
-    }
-  }
-}
-
 // Stats snapshot for GET /api/stats. Runs on the loop task (from tick());
 // same sources as the stats CLI replies and `get mqtt.stats`.
 void MyMesh::buildStatsJson(char* buf, size_t buf_size) {
   char ip[20] = "";
-  int wifi_rssi = 0;
-  if (WiFi.status() == WL_CONNECTED) {
-    strncpy(ip, WiFi.localIP().toString().c_str(), sizeof(ip) - 1);
-    wifi_rssi = WiFi.RSSI();
-  } else if (_webconfig && _webconfig->mode() == WebConfigServer::MODE_SETUP) {
+  char wifi_rssi[12] = "null";
+  NetworkLink& network = activeNetworkLink();
+  const char* network_medium = network.mediumName();
+  if (network.isConnected()) {
+    strncpy(ip, network.localIP().toString().c_str(), sizeof(ip) - 1);
+    const int signal = network.rssi();
+    if (signal != INT_MIN) snprintf(wifi_rssi, sizeof(wifi_rssi), "%d", signal);
+  }
+  else if (_webconfig && _webconfig->mode() == WebConfigServer::MODE_SETUP) {
     strncpy(ip, WiFi.softAPIP().toString().c_str(), sizeof(ip) - 1);
+    network_medium = "wifi-ap";
   }
   int pos = snprintf(buf, buf_size,
       "{\"uptime_s\":%lu,\"batt_mv\":%u,"
@@ -1334,7 +1387,8 @@ void MyMesh::buildStatsJson(char* buf, size_t buf_size) {
       "\"airtime_s\":%lu,\"rx_airtime_s\":%lu,"
       "\"recv\":%lu,\"sent\":%lu,\"rx_err\":%lu,"
       "\"sent_flood\":%lu,\"sent_direct\":%lu,\"recv_flood\":%lu,\"recv_direct\":%lu,"
-      "\"tx_queue\":%d,\"wifi_rssi\":%d,\"ip\":\"%s\",\"mqtt_queue\":%d,\"slots\":[",
+      "\"tx_queue\":%d,\"wifi_rssi\":%s,\"network_medium\":\"%s\","
+      "\"ip\":\"%s\",\"mqtt_queue\":%d,\"slots\":[",
       (unsigned long)(uptime_millis / 1000), (unsigned)board.getBattMilliVolts(),
       (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(),
       (unsigned long)ESP.getMaxAllocHeap(),
@@ -1345,7 +1399,7 @@ void MyMesh::buildStatsJson(char* buf, size_t buf_size) {
       (unsigned long)radio_driver.getPacketsRecvErrors(),
       (unsigned long)getNumSentFlood(), (unsigned long)getNumSentDirect(),
       (unsigned long)getNumRecvFlood(), (unsigned long)getNumRecvDirect(),
-      (int)_mgr->getOutboundCount(0xFFFFFFFF), wifi_rssi, ip,
+      (int)_mgr->getOutboundCount(0xFFFFFFFF), wifi_rssi, network_medium, ip,
       bridge ? bridge->getQueueSize() : 0);
   if (pos < 0 || pos >= (int)buf_size - 3) return;  // truncated; snprintf terminated it
   bool first = true;
@@ -1481,7 +1535,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
         sprintf(reply, "OK - scopes queued (%us discovery remaining)", remaining_secs);
         MESH_DEBUG_PRINTLN("Neighbor scopes queued behind active discovery (%us remaining)", remaining_secs);
       }
-    } else if (!startNeighborDiscover(reply)) {
+    } else if (!startNeighborDiscover(reply, false)) {
       // reply already set by startNeighborDiscover
     }
 #elif defined(WITH_MQTT_BRIDGE)
@@ -1497,6 +1551,8 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       addSystemPost(msg);
       snprintf(reply, MAX_POST_TEXT_LEN, "OK");
     }
+  } else if (memcmp(command, "set repeat on", 13) == 0) {
+    strcpy(reply, "ERR - repeat now deprecated");
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1510,6 +1566,10 @@ void MyMesh::loop() {
   // Check radio FIRST to ensure we don't miss incoming packets
   // MQTT processing can take time, so we prioritize radio reception
   mesh::Mesh::loop();
+
+#ifdef WITH_MQTT_BRIDGE
+  _bridge_ctl.poll(*this, bridge);
+#endif
 #ifdef WITH_MQTT_BRIDGE
   // bridge.loop() is now handled by FreeRTOS task on Core 0 - no need to call it here
 #endif
@@ -1596,38 +1656,7 @@ void MyMesh::loop() {
 #if defined(WITH_MQTT_BRIDGE) && defined(OTA_MANIFEST_BASE)
   if (_ota_update_at && millisHasNowPassed(_ota_update_at)) { // deferred `ota update`
     _ota_update_at = 0;                                       // clear timer
-    // The "Beginning update..." reply has now been queued.  Flush it before OTA
-    // blocks the loop until reboot, then free a running bridge for heap headroom.
-    // Remember its state: an OTA request must not enable MQTT that an operator
-    // had deliberately stopped.
-    Serial.println("OTA: starting update");
-    const bool bridge_was_running = bridge && bridge->isRunning();
-    drainOutbound(OTA_TX_DRAIN_TIMEOUT_MS);
-
-    bool may_flash = true;
-    if (bridge_was_running) {
-      setBridgeState(false);
-      // OTA must not write after a forced/timed-out MQTT shutdown: its TLS/heap
-      // ownership is uncertain until a subsequent clean start/stop cycle.
-      may_flash = bridge && bridge->canFlashAfterStop();
-      if (!may_flash) {
-        Serial.println("OTA: aborted, MQTT stop did not complete cleanly");
-      }
-    }
-
-    char ota_reply[160];
-    if (may_flash && !_cli.getBoard()->otaFromManifest(getFirmwareVer(), false, ota_reply, nullptr)) {
-      Serial.print("OTA: aborted - "); Serial.println(ota_reply);
-      may_flash = false;
-    }
-
-    // Successful otaFromManifest() reboots and never returns.  Restore only a
-    // bridge that was running before this attempt; leave an intentionally
-    // stopped bridge stopped after any OTA refusal or download failure.
-    if (!may_flash && bridge_was_running) {
-      Serial.println("OTA: resuming bridge");
-      setBridgeState(true);
-    }
+    _bridge_ctl.runOta(*this, bridge, false);
   }
 #endif
 
@@ -1653,9 +1682,15 @@ void MyMesh::loop() {
   //   stage 1 - zero-hop node-discover refreshes the neighbour table (60s window)
   //   stage 2 - anon-regions scope query per neighbour (startNeighborDiscover)
   // then the table JSON is published and the next cycle is rescheduled.
-  bool periodic_neighbors_enabled = _cli.getObserverPrefs()->mqtt_neighbors_enabled;
+  bool periodic_neighbors_enabled =
+      mqttNeighborsCollectionEnabled(_cli.getObserverPrefs(), RUNTIME_MQTT_SLOTS);
   if (neighbor_discover_active) {
-    loopNeighborDiscover();
+    if (neighbor_discover_periodic && !periodic_neighbors_enabled) {
+      abortNeighborDiscover();
+      MESH_DEBUG_PRINTLN("MQTT periodic neighbor scope pass cancelled");
+    } else {
+      loopNeighborDiscover();
+    }
   } else if (neighbor_table_refresh_active) {
     if (neighbor_table_refresh_periodic && !periodic_neighbors_enabled) {
       // periodic switched off mid-refresh -> cancel (leave pending_discover_tag alone)
@@ -1670,7 +1705,7 @@ void MyMesh::loop() {
       neighbor_table_refresh_periodic = false;
       char tmp_reply[80];
       const char* origin_str = was_periodic ? "periodic" : "manual";
-      if (startNeighborDiscover(tmp_reply)) {
+      if (startNeighborDiscover(tmp_reply, was_periodic)) {
         MESH_DEBUG_PRINTLN("MQTT %s %s", origin_str, tmp_reply);
       } else {
         if (periodic_neighbors_enabled) {
@@ -2036,13 +2071,22 @@ void MyMesh::finishNeighborDiscover() {
       neighbor_discover_truncated);
 
     if (json_len > 0 && bridge) {
-      bridge->requestPublishNeighbors(json_buf, (size_t)json_len);
+      uint8_t slots = mqttNeighborsSlotMask(_cli.getObserverPrefs(), RUNTIME_MQTT_SLOTS,
+                                            neighbor_discover_periodic);
+      bridge->requestPublishNeighbors(json_buf, (size_t)json_len, slots);
     }
   }
 
   neighborsFree(scratch);
   neighborsFree(json_buf);
 
+  clearNeighborDiscoverState();
+  if (mqttNeighborsCollectionEnabled(_cli.getObserverPrefs(), RUNTIME_MQTT_SLOTS)) {
+    next_neighbors_publish = futureMillis(_cli.getObserverPrefs()->mqtt_neighbors_interval);
+  }
+}
+
+void MyMesh::clearNeighborDiscoverState() {
   neighbor_discover_active = false;
   neighbor_discover_count = 0;
   neighbor_discover_next = 0;
@@ -2052,9 +2096,15 @@ void MyMesh::finishNeighborDiscover() {
   neighbor_discover_truncated = false;
   neighbor_discover_until = 0;
   neighbor_discover_request = NULL;
-  if (_cli.getObserverPrefs()->mqtt_neighbors_enabled) {
-    next_neighbors_publish = futureMillis(_cli.getObserverPrefs()->mqtt_neighbors_interval);
-  }
+}
+
+// Drop a periodic scope pass whose collection was switched off mid-run, so it
+// stops spending airtime on a snapshot no slot would receive. A request already
+// on air is left to finish; with the pass inactive its callbacks ignore it.
+void MyMesh::abortNeighborDiscover() {
+  cancelNeighborDiscoverRequest();
+  clearNeighborDiscoverState();
+  next_neighbors_publish = 0;
 }
 
 // Advance the newest-first scope-query phase. Keep only one request in flight so
@@ -2127,7 +2177,7 @@ bool MyMesh::neighborDiscoverReady(char* reply) {
 
 // Snapshot the neighbor table newest-first. loopNeighborDiscover() emits one
 // anon-regions query at a time so hidden responders do not reply as a burst.
-bool MyMesh::startNeighborDiscover(char* reply) {
+bool MyMesh::startNeighborDiscover(char* reply, bool periodic) {
   if (neighbor_discover_active) {
     strcpy(reply, "Err - neighbor discover already active");
     return false;
@@ -2169,6 +2219,7 @@ bool MyMesh::startNeighborDiscover(char* reply) {
 
   neighbor_discover_next = 0;
   resetNeighborDiscoverJsonBudget();
+  neighbor_discover_periodic = periodic;
   neighbor_discover_active = true;
   neighbor_discover_until = 0;
   neighbor_discover_request = NULL;

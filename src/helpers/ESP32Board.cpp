@@ -1,534 +1,199 @@
 #ifdef ESP_PLATFORM
 
 #include "ESP32Board.h"
+#include "NetworkLink.h"
 #include <target.h>
+
+// The RTC backup of ESP32RTCClock, declared in ESP32Board.h.
+RTC_NOINIT_ATTR uint32_t _rtc_backup_time;
+RTC_NOINIT_ATTR uint32_t _rtc_backup_magic;
 
 #if defined(ADMIN_PASSWORD) && !defined(DISABLE_WIFI_OTA)   // Repeater or Room Server only
 #include <WiFi.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <AsyncElegantOTA.h>
+#include <Update.h>
 
 #include <SPIFFS.h>
+#include <new>
+
+#include "esp32/HttpPort80Lease.h"
+
+namespace {
+
+AsyncWebServer* ota_server = nullptr;
+bool ota_routes_registered = false;
+bool ota_server_running = false;
+bool ota_raised_ap = false;
+bool ota_started_radio = false;  // the OTA AP turned Wi-Fi on
+bool ota_network_locked = false;
+uint32_t ota_started_at = 0;
+char ota_id_buf[60];
+char ota_home_buf[90];
+char ota_url_buf[80];
+
+void otaRegisterRoutes() {
+  ota_server->on("/", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->send(200, "text/html", ota_home_buf);
+  });
+  ota_server->on("/log", HTTP_GET, [](AsyncWebServerRequest* request) {
+    request->send(SPIFFS, "/packet_log", "text/plain");
+  });
+  AsyncElegantOTA.begin(ota_server);
+  ota_routes_registered = true;
+}
+
+void otaReleaseTransport() {
+  if (ota_server) ota_server->end();
+  if (ota_raised_ap) WiFi.softAPdisconnect(true);
+  // softAPdisconnect leaves the STA prepareWifiForAp() started; restore off.
+  if (ota_started_radio) WiFi.mode(WIFI_OFF);
+  ota_raised_ap = false;
+  ota_started_radio = false;
+  ota_server_running = false;
+  ota_started_at = 0;
+  if (ota_network_locked) {
+    activeNetworkLink().unlockSwitching();
+    ota_network_locked = false;
+  }
+  HttpPort80Lease::release(HttpPort80Lease::Owner::Ota);
+}
+
+}  // namespace
 
 bool ESP32Board::startOTAUpdate(const char* id, char reply[], bool force_ap) {
-  inhibit_sleep = true;   // prevent sleep during OTA
+  if (ota_server_running) {
+    ota_started_at = millis();
+    snprintf(reply, 160, "Started: %s", ota_url_buf);
+    return true;
+  }
+  if (!HttpPort80Lease::acquire(HttpPort80Lease::Owner::Ota)) {
+    snprintf(reply, 160, "Error: port 80 is in use by %s",
+             HttpPort80Lease::ownerName());
+    return false;
+  }
 
-  // If the device is already on a WiFi network (e.g. an observer joined in STA
-  // mode), serve ElegantOTA on the station IP so it's reachable from the LAN
-  // without joining a separate AP. Otherwise raise the MeshCore-OTA SoftAP.
+  inhibit_sleep = true;   // prevent sleep during OTA
+  activeNetworkLink().lockSwitching();
+  ota_network_locked = true;
+
+  // If the device is already on its selected network, serve ElegantOTA on that
+  // address so it is reachable without joining a separate AP. Otherwise raise
+  // the MeshCore-OTA SoftAP.
   // force_ap ("start ota ap") always raises the SoftAP, so the OTA UI stays
   // reachable even when the joined network applies client isolation and the
   // station IP can't be reached.
   IPAddress ip;
-  if (!force_ap && WiFi.status() == WL_CONNECTED) {
-    ip = WiFi.localIP();
+  if (NetworkPolicy::startOtaUsesSelectedNetwork(
+          force_ap, activeNetworkLink().isConnected())) {
+    ip = activeNetworkLink().localIP();
   } else {
-    WiFi.softAP("MeshCore-OTA", NULL);
+    // Cap first: OTA pairs sustained Wi-Fi TX with flash writes.
+    ota_started_radio = activeNetworkLink().prepareWifiForAp();
+    ota_raised_ap = WiFi.softAP("MeshCore-OTA", NULL);
+    if (ota_raised_ap) activeNetworkLink().reapplyWifiTxPower();
+    if (!ota_raised_ap) {
+      otaReleaseTransport();
+      inhibit_sleep = false;
+      strcpy(reply, "Error: failed to start OTA AP");
+      return false;
+    }
     ip = WiFi.softAPIP();
   }
 
-  sprintf(reply, "Started: http://%s/update", ip.toString().c_str());
+  snprintf(ota_id_buf, sizeof(ota_id_buf), "%s (%s)", id,
+           getManufacturerName());
+  snprintf(ota_home_buf, sizeof(ota_home_buf),
+           "<H2>Hi! I am a MeshCore Repeater. ID: %s</H2>", id);
+  snprintf(ota_url_buf, sizeof(ota_url_buf), "http://%s/update",
+           ip.toString().c_str());
+
+  if (!ota_server) {
+    ota_server = new (std::nothrow) AsyncWebServer(80);
+    if (!ota_server) {
+      otaReleaseTransport();
+      inhibit_sleep = false;
+      strcpy(reply, "Error: insufficient memory for OTA server");
+      return false;
+    }
+  }
+  AsyncElegantOTA.setID(ota_id_buf);
+  if (!ota_routes_registered) otaRegisterRoutes();
+  ota_server->begin();
+  if (ota_server->state() != LISTEN) {
+    otaReleaseTransport();
+    inhibit_sleep = false;
+    strcpy(reply, "Error: failed to bind OTA server to port 80");
+    return false;
+  }
+
+  ota_server_running = true;
+  ota_started_at = millis();
+  snprintf(reply, 160, "Started: %s", ota_url_buf);
   MESH_DEBUG_PRINTLN("startOTAUpdate: %s", reply);
-
-  static char id_buf[60];
-  sprintf(id_buf, "%s (%s)", id, getManufacturerName());
-  static char home_buf[90];
-  sprintf(home_buf, "<H2>Hi! I am a MeshCore Repeater. ID: %s</H2>", id);
-
-  AsyncWebServer* server = new AsyncWebServer(80);
-
-  server->on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send(200, "text/html", home_buf);
-  });
-  server->on("/log", HTTP_GET, [](AsyncWebServerRequest *request) {
-    request->send(SPIFFS, "/packet_log", "text/plain");
-  });
-
-  AsyncElegantOTA.setID(id_buf);
-  AsyncElegantOTA.begin(server);    // Start ElegantOTA
-  server->begin();
 
   return true;
 }
 
+bool ESP32Board::stopOTAUpdate(char reply[]) {
+  if (!ota_server_running) return false;
+  if (Update.isRunning()) {
+    strcpy(reply, "Error: firmware upload is in progress");
+    return false;
+  }
+
+  otaReleaseTransport();
+  inhibit_sleep = false;
+  strcpy(reply, "OK - OTA web server stopped");
+  return true;
+}
+
+bool ESP32Board::isOTAUpdateInProgress() const {
+  return ota_server_running && Update.isRunning();
+}
+
+bool ESP32Board::isOTAPortalOpen() const {
+  return ota_server_running;
+}
+
+void ESP32Board::maintainOTAUpdate(uint32_t now_ms) {
+  bool client_closed = false;
+  uint32_t armed_ms = 0;
+  if (AsyncElegantOTA.restartArmed(armed_ms, client_closed)) {
+    if (NetworkPolicy::manualOtaRestartDue(now_ms, armed_ms, client_closed)) {
+      Serial.println("OTA: restarting after upload reply");
+      Serial.flush();
+      ESP.restart();
+    }
+    return;
+  }
+
+  if (!ota_server_running || Update.isRunning()) return;
+  if (!NetworkPolicy::manualOtaTimeoutDue(now_ms, ota_started_at, false)) return;
+  char reply[160];
+  if (stopOTAUpdate(reply)) MESH_DEBUG_PRINTLN("OTA: %s", reply);
+}
+
 #else
 bool ESP32Board::startOTAUpdate(const char* id, char reply[], bool force_ap) {
+  (void)id; (void)reply; (void)force_ap;
   return false; // not supported
 }
-#endif
-
-// ---------------------------------------------------------------------------
-// Manifest-driven pull OTA (observer / MQTT-bridge builds only)
-//
-// The observer already holds a live WiFi station connection (for the MQTT
-// bridge) and embeds a root-CA bundle, so it can fetch its own firmware. The
-// caller (CommonCLI) stops the MQTT bridge first to free heap/TLS, then calls
-// this. We read the web-flasher manifest (config.json), find the `flash-update`
-// (app-only) build for our own variant, refuse partition-change releases (OTA
-// can't rewrite the partition table), skip if already up to date, then stream
-// the .bin straight into the inactive OTA slot via HTTPUpdate.
-// ---------------------------------------------------------------------------
-#if defined(WITH_MQTT_BRIDGE)
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
-#include <HTTPUpdate.h>
-#include <ArduinoJson.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/task.h>
-#include <esp_partition.h>
-
-// Embedded CA bundle (produced by board_build.embed_files). Weak so non-bundle
-// builds still link; we check for presence at runtime.
-extern const uint8_t rootca_crt_bundle_start[] asm("_binary_src_certs_x509_crt_bundle_bin_start") __attribute__((weak));
-extern const uint8_t rootca_crt_bundle_end[] asm("_binary_src_certs_x509_crt_bundle_bin_end") __attribute__((weak));
-
-// Extract the trailing build hash. For a filename we first drop a ".bin"
-// suffix, then take the token after the last '-'. Works for both the manifest
-// asset name ("...-v1.16.0-8b084d5.bin" -> "8b084d5") and the embedded
-// FIRMWARE_VERSION ("v1.16.0-observer-8b084d5" -> "8b084d5").
-static void ota_extractHash(const char* s, char* out, size_t out_sz) {
-  if (!s) { if (out_sz) out[0] = 0; return; }
-  size_t len = strlen(s);
-  if (len > 4 && strcmp(s + len - 4, ".bin") == 0) len -= 4;
-  size_t i = len;
-  while (i > 0 && s[i - 1] != '-') i--;
-  size_t n = len - i;
-  if (n >= out_sz) n = out_sz - 1;
-  memcpy(out, s + i, n);
-  out[n] = 0;
-}
-
-// Split a version token "vMAJOR.MINOR.PATCH[.BUILD]" into its base
-// ("vMAJOR.MINOR.PATCH") and build number (BUILD, or -1 if there's no 4th
-// component). The base has exactly two dots; a third dot introduces the build.
-static void ota_parseVersion(const char* ver, char* base_out, size_t base_sz, int* build_out) {
-  *build_out = -1;
-  if (base_sz) base_out[0] = 0;
-  if (!ver) return;
-  int dots = 0, third_dot = -1;
-  for (int j = 0; ver[j]; j++) {
-    if (ver[j] == '.' && ++dots == 3) { third_dot = j; break; }
-  }
-  if (third_dot >= 0) {
-    size_t n = (size_t)third_dot;
-    if (n >= base_sz) n = base_sz - 1;
-    memcpy(base_out, ver, n);
-    base_out[n] = 0;
-    *build_out = atoi(ver + third_dot + 1);
-  } else {
-    strncpy(base_out, ver, base_sz - 1);
-    base_out[base_sz - 1] = 0;
-  }
-}
-
-// Canonical signature of the FLASHED partition table — MUST match
-// scripts/partition_signature.py: each entry "type:subtype:offset:size" in
-// lowercase hex, sorted by offset, joined by ','. Lets `ota update` compare the
-// target build's partition layout (carried in the manifest as partSig) against
-// what's actually on this device, instead of a blanket per-variant flag.
-static void ota_partitionSignature(char* out, size_t out_sz) {
-  struct PE { uint8_t type, subtype; uint32_t off, size; } e[24];
-  int n = 0;
-  esp_partition_iterator_t it =
-      esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, nullptr);
-  while (it != nullptr && n < (int)(sizeof(e) / sizeof(e[0]))) {
-    const esp_partition_t* p = esp_partition_get(it);
-    e[n].type = (uint8_t)p->type;
-    e[n].subtype = (uint8_t)p->subtype;
-    e[n].off = p->address;
-    e[n].size = p->size;
-    n++;
-    it = esp_partition_next(it);
-  }
-  esp_partition_iterator_release(it);  // safe on NULL (loop exhausted)
-  // insertion sort by offset (matches the script's sort key)
-  for (int i = 1; i < n; i++) {
-    PE k = e[i];
-    int j = i - 1;
-    while (j >= 0 && e[j].off > k.off) { e[j + 1] = e[j]; j--; }
-    e[j + 1] = k;
-  }
-  size_t pos = 0;
-  if (out_sz) out[0] = 0;
-  for (int i = 0; i < n && pos + 1 < out_sz; i++) {
-    pos += snprintf(out + pos, out_sz - pos, "%s%x:%x:%x:%x",
-                    i ? "," : "", e[i].type, e[i].subtype, (unsigned)e[i].off, (unsigned)e[i].size);
-  }
-}
-
-// Spawn policy for the OTA worker. The message is a shared constant because the
-// callers that can still recover from it (otaManage, the CLI "ota update") recognise
-// it by string to fall through to the deferred, bridge-down attempt.
-#ifndef OTA_SPAWN_ATTEMPTS
-  #define OTA_SPAWN_ATTEMPTS 4
-#endif
-#ifndef OTA_SPAWN_RETRY_MS
-  #define OTA_SPAWN_RETRY_MS 250
-#endif
-// Parameters handed to the worker task; lives on otaFromManifest()'s stack,
-// which stays valid because that function blocks until the worker signals done.
-struct OtaTaskArgs {
-  ESP32Board* self;
-  const char* current_ver;
-  bool dry_run;
-  char* reply;
-  const uint8_t* controller_pubkey;
-  volatile bool result;
-  volatile bool done;
-};
-
-static void ota_task_entry(void* param) {
-  OtaTaskArgs* a = static_cast<OtaTaskArgs*>(param);
-  a->result = a->self->otaFromManifestImpl(a->current_ver, a->dry_run, a->reply,
-                                          a->controller_pubkey);
-  a->done = true;        // on a successful `ota update` we reboot before reaching here
-  vTaskDelete(nullptr);
-}
-
-bool ESP32Board::otaFromManifest(const char* current_ver, bool dry_run, char reply[], const uint8_t* controller_pubkey) {
-  // The TLS handshake (cert-bundle verify) + JSON parse / HTTPUpdate use far more
-  // stack than the ~8 KB loop task offers — especially when reached via the deep
-  // mesh-receive call chain (it overflows the loopTask canary). Run the work in a
-  // dedicated 24 KB-stack task and block here until it finishes. The big stack is
-  // freed when the task exits; on a successful update the chip reboots inside it.
-  OtaTaskArgs args = { this, current_ver, dry_run, reply, controller_pubkey, false, false };
-  TaskHandle_t handle = nullptr;
-  // The 24 KB stack has to come out of internal heap in one piece, and with the MQTT
-  // bridge's TLS session up on a no-PSRAM board that is not always there at the instant
-  // asked. Seen on a bench Heltec V3: `ota check` got the task, `ota update` thirty
-  // seconds later did not, `ota check` three minutes after that did again. Starvation
-  // that transient deserves a few tries, not an operator-visible refusal on the first.
-  BaseType_t ok = pdFAIL;
-  for (int attempt = 0; attempt < OTA_SPAWN_ATTEMPTS && ok != pdPASS; attempt++) {
-    if (attempt) delay(OTA_SPAWN_RETRY_MS);   // yields; lets a freed TLS buffer coalesce
-    ok = xTaskCreatePinnedToCore(ota_task_entry, "ota", 24576, &args, 5, &handle, 1);
-  }
-  if (ok != pdPASS) {
-    strcpy(reply, OTA_SPAWN_FAILED_MSG);
-    return false;
-  }
-  while (!args.done) {
-    delay(50);  // Arduino delay() yields to other tasks
-  }
-  return args.result;
-}
-
-bool ESP32Board::otaFromManifestImpl(const char* current_ver, bool dry_run, char reply[], const uint8_t* controller_pubkey) {
-#if !defined(OTA_MANIFEST_BASE) || !defined(OTA_VARIANT)
-  strcpy(reply, "ERR: OTA not configured (build via build.sh)");
-  return false;
-#else
-  if (WiFi.status() != WL_CONNECTED) {
-    strcpy(reply, "ERR: WiFi not connected");
-    return false;
-  }
-
-  size_t bundle_len = 0;
-  if (rootca_crt_bundle_start != nullptr && rootca_crt_bundle_end != nullptr &&
-      rootca_crt_bundle_end > rootca_crt_bundle_start) {
-    bundle_len = (size_t)(rootca_crt_bundle_end - rootca_crt_bundle_start);
-  }
-  if (!dry_run && bundle_len == 0) {
-    strcpy(reply, "ERR: no embedded cert bundle");
-    return false;
-  }
-
-  // --- Fetch this variant's slim manifest ----------------------------------
-  // <OTA_MANIFEST_BASE>/<OTA_VARIANT>.json — a ~180 byte per-variant file, not the
-  // full config.json.
-  char murl[200];
-  HTTPClient http;
-  WiFiClientSecure mclient;  // only used for the HTTPS (update) path
-
-  if (dry_run) {
-    // `ota check`: fetch over PLAIN HTTP. With no TLS handshake the fetch costs
-    // negligible heap, so the check runs with the MQTT bridge UP even on no-PSRAM
-    // — where the cert-bundle TLS verify would otherwise exhaust internal heap
-    // alongside the two live MQTT TLS sessions (free heap collapses to a few KB
-    // and the handshake + the bridge both fail). This only reads version info; the
-    // firmware download below (ota update) is always TLS-verified. Requires the
-    // manifest host to serve /v over HTTP (no forced HTTPS redirect).
-    if (strncmp(OTA_MANIFEST_BASE, "https://", 8) == 0) {
-      snprintf(murl, sizeof(murl), "http://%s/%s.json", OTA_MANIFEST_BASE + 8, OTA_VARIANT);
-    } else {
-      snprintf(murl, sizeof(murl), "%s/%s.json", OTA_MANIFEST_BASE, OTA_VARIANT);
-    }
-    if (!http.begin(murl)) {
-      strcpy(reply, "ERR: manifest connect failed");
-      return false;
-    }
-  } else {
-    // `ota update`: fetch the manifest with a client that MATCHES the base's scheme.
-    // It used to hand the URL to a TLS client unconditionally, which meant an http://
-    // manifest base (a manifest served by the controller on the local network, rather
-    // than from a public host) made `ota check` succeed and `ota update` fail on the
-    // same URL -- confusing, because check does the identical fetch in plaintext.
-    //
-    // The FIRMWARE IMAGE download below is always TLS-verified regardless; only the
-    // manifest follows the base. Note what that means: over a plain-http base, anyone
-    // who can tamper with that fetch chooses which (still cert-verified) host the image
-    // comes from. Acceptable for a base you control on your own network; not for one
-    // reached across the open internet.
-    snprintf(murl, sizeof(murl), "%s/%s.json", OTA_MANIFEST_BASE, OTA_VARIANT);
-    const bool manifest_tls = (strncmp(murl, "https://", 8) == 0);
-    bool began;
-    if (manifest_tls) {
-      // The bridge is torn down for an update so heap is free, and integrity matters
-      // because we are about to flash.
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-      mclient.setCACertBundle(rootca_crt_bundle_start, bundle_len);
-#else
-      mclient.setCACertBundle(rootca_crt_bundle_start);
-#endif
-      mclient.setTimeout(15000);
-      began = http.begin(mclient, murl);
-    } else {
-      began = http.begin(murl);
-    }
-    if (!began) {
-      strcpy(reply, "ERR: manifest connect failed");
-      return false;
-    }
-  }
-
-  if (!dry_run) { Serial.print("OTA: checking manifest "); Serial.println(murl); }
-
-  // Force HTTP/1.0: a CDN (e.g. Cloudflare) answers HTTP/1.1 with chunked encoding
-  // and no Content-Length; the raw chunked stream corrupts the parse. HTTP/1.0
-  // yields a Connection: close, unframed body.
-  http.useHTTP10(true);
-  http.setTimeout(20000);
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) {
-    snprintf(reply, 160, "ERR: manifest HTTP %d", code);
-    http.end();
-    return false;
-  }
-
-  WiFiClient* stream = http.getStreamPtr();
-  stream->setTimeout(20000);  // readBytes honours this, so a slow TLS link != EOF
-
-  JsonDocument doc;
-  DeserializationError err = deserializeJson(doc, *stream);
-  http.end();
-  if (err) {
-    snprintf(reply, 160, "ERR: manifest parse (%s)", err.c_str());
-    return false;
-  }
-
-  // Copy fields out before the document is reused/cleared.
-  char file_url[200] = {0}, avail_version[40] = {0}, avail_base[40] = {0}, avail_hash[24] = {0};
-  strncpy(file_url, doc["file"] | "", sizeof(file_url) - 1);
-  // The merged image is bootloader + partition table + app for a cable flash at 0x0.
-  // Written into the OTA app slot it is a brick with no rollback to come back from. The
-  // release tooling can no longer name it, but this node verifies what it is told, not
-  // who told it -- a hand-edited or hostile manifest gets the same refusal.
-  if (strstr(file_url, "-merged") != nullptr) {
-    strcpy(reply, "ERR: manifest names a merged (cable-flash) image; refusing");
-    return false;
-  }
-  strncpy(avail_version, doc["version"] | "", sizeof(avail_version) - 1);
-  strncpy(avail_base, doc["baseVersion"] | "", sizeof(avail_base) - 1);
-  strncpy(avail_hash, doc["hash"] | "", sizeof(avail_hash) - 1);
-  int avail_build = doc["build"] | -1;
-  bool legacy_partition_change = doc["partitionChange"] | false;
-  char manifest_partsig[256] = {0};
-  strncpy(manifest_partsig, doc["partSig"] | "", sizeof(manifest_partsig) - 1);
-  char manifest_sha[80] = {0}, manifest_sig[160] = {0};
-  strncpy(manifest_sha, doc["sha256"] | "", sizeof(manifest_sha) - 1);
-  strncpy(manifest_sig, doc["sig"] | "", sizeof(manifest_sig) - 1);
-  doc.clear();
-
-  if (!file_url[0]) {
-    strcpy(reply, "ERR: manifest missing file");
-    return false;
-  }
-
-  // --- Is this manifest ours? -------------------------------------------------
-  // The manifest names the URL this node will fetch its own firmware from, so before
-  // signing it, write access to the host serving it WAS the authority to run code on
-  // every node in the field -- no key, no compromise of anything we hold. A digest in
-  // the manifest never helped: whoever forges the manifest picks the digest too.
-  //
-  // Verified against the controller key this node already holds and already trusts for
-  // tasking. Checked BEFORE the version comparison, so an unsigned or forged manifest
-  // cannot even influence the "up to date" answer -- which `ota update` gates on.
-  {
-    bool have_key = controller_pubkey != nullptr;
-    if (have_key) {
-      // All-zero is the codebase's 'unset' marker for this key (see NodePrefs).
-      bool any = false;
-      for (size_t i = 0; i < PUB_KEY_SIZE; i++) { if (controller_pubkey[i]) { any = true; break; } }
-      have_key = any;
-    }
-    if (!have_key) {
-      // No controller key means nothing here can be trusted to say what to install.
-      strcpy(reply, "ERR: no controller key on this node; refusing an unverifiable update");
-      return false;
-    }
-    if (!manifest_sig[0]) {
-      strcpy(reply, "ERR: manifest is not signed");
-      return false;
-    }
-    uint8_t sig[SIGNATURE_SIZE];
-    if (strlen(manifest_sig) != SIGNATURE_SIZE * 2
-        || !mesh::Utils::fromHex(sig, SIGNATURE_SIZE, manifest_sig)) {
-      strcpy(reply, "ERR: manifest signature malformed");
-      return false;
-    }
-    // Rebuilt in the same fixed order the signer uses. Deliberately NOT a re-serialisation
-    // of the parsed JSON: reproducing another implementation's byte-for-byte output is a
-    // promise neither side can keep, and a signature that only sometimes verifies is worse
-    // than none. Every field below is one this function goes on to ACT on.
-    char signing_input[560];
-    int n = snprintf(signing_input, sizeof(signing_input),
-                     "sonar-manifest-v1\n%s\n%s\n%s\n%d\n%s\n%s",
-                     avail_version, file_url, avail_base, avail_build,
-                     manifest_partsig, manifest_sha);
-    if (n <= 0 || n >= (int)sizeof(signing_input)) {
-      strcpy(reply, "ERR: manifest too large to verify");
-      return false;
-    }
-    if (!mesh::Identity(controller_pubkey).verify(sig, (const uint8_t*)signing_input, n)) {
-      strcpy(reply, "ERR: manifest signature does not match this node's controller");
-      return false;
-    }
-  }
-
-  // Partition compatibility: prefer the precise per-build signature — compare the
-  // target build's partition layout (manifest partSig) to what's actually flashed
-  // on THIS device. Refuse only on a real mismatch (OTA can't rewrite the table).
-  // Fall back to the legacy bool for manifests that predate partSig.
-  bool partition_change;
-  if (manifest_partsig[0]) {
-    char dev_partsig[256];
-    ota_partitionSignature(dev_partsig, sizeof(dev_partsig));
-    partition_change = (strcmp(dev_partsig, manifest_partsig) != 0);
-  } else {
-    partition_change = legacy_partition_change;
-  }
-
-  // --- Determine current-vs-available --------------------------------------
-  // Our running version token (e.g. "v1.16.0.5"), i.e. current_ver up to the
-  // first '-' (which precedes "-observer-<hash>").
-  char own_version[40] = {0};
-  for (size_t i = 0; current_ver && current_ver[i] && current_ver[i] != '-' && i < sizeof(own_version) - 1; i++) {
-    own_version[i] = current_ver[i];
-  }
-  char own_base[40];
-  int own_build;
-  ota_parseVersion(own_version, own_base, sizeof(own_base), &own_build);
-
-  // Fallback identity by commit hash (handles pre-build-number / local images that
-  // carry no 4th version component). Shared-prefix compare absorbs the 7- vs 8-char
-  // git abbreviation difference.
-  char cur_hash[24];
-  ota_extractHash(current_ver, cur_hash, sizeof(cur_hash));
-  size_t lh = strlen(avail_hash), lc = strlen(cur_hash);
-  size_t m = (lh < lc) ? lh : lc;
-  bool hash_equal = (m >= 7 && strncmp(avail_hash, cur_hash, m) == 0);
-
-  bool same_base = (own_base[0] && avail_base[0] && strcmp(own_base, avail_base) == 0);
-  bool have_builds = (own_build >= 0 && avail_build >= 0);
-  bool diff_base = (own_base[0] && avail_base[0] && !same_base);
-
-  int behind = 0;
-  bool up_to_date;
-  if (same_base && have_builds) {
-    behind = avail_build - own_build;
-    up_to_date = (behind <= 0);
-  } else if (diff_base) {
-    up_to_date = false;  // different base version is always an update
-  } else {
-    up_to_date = hash_equal;  // unknown build numbers -> fall back to hash
-  }
-
-  // Display strings carry the short commit hash in the same form as the asset
-  // filename, e.g. "v1.16.0.2 (5acfdd7)" (or just the hash if there's no version).
-  char avail_disp[72], own_disp[72];
-  if (avail_version[0]) snprintf(avail_disp, sizeof(avail_disp), "%s (%s)", avail_version, avail_hash);
-  else                  snprintf(avail_disp, sizeof(avail_disp), "%s", avail_hash);
-  if (own_version[0])   snprintf(own_disp, sizeof(own_disp), "%s (%s)", own_version, cur_hash);
-  else                  snprintf(own_disp, sizeof(own_disp), "%s", cur_hash);
-  const char* pc_note = partition_change ? " [partition change: cable flash]" : "";
-
-  // --- Report (dry run / `ota check`) --------------------------------------
-  // Returns true iff an OTA-applicable update is available (not up-to-date and not
-  // a partition-change build). `ota check` ignores the return and just shows the
-  // reply; `ota update` uses it to decide whether to actually schedule the flash.
-  if (dry_run) {
-    if (up_to_date) {
-      snprintf(reply, 160, "up to date: %s", avail_disp);
-    } else if (same_base && have_builds) {
-      snprintf(reply, 160, "update available: %s -> %s (%d behind)%s", own_disp, avail_disp, behind, pc_note);
-    } else if (diff_base) {
-      snprintf(reply, 160, "update available: %s -> %s (new base)%s", own_disp, avail_disp, pc_note);
-    } else {
-      snprintf(reply, 160, "update available: %s -> %s%s", own_disp, avail_disp, pc_note);
-    }
-    return (!up_to_date && !partition_change);
-  }
-
-  // --- Gates (real `ota update`) -------------------------------------------
-  if (partition_change) {
-    snprintf(reply, 160, "ERR: %s needs cable flash (partition change)", avail_disp);
-    return false;
-  }
-  if (up_to_date) {
-    snprintf(reply, 160, "OK: already up to date: %s", avail_disp);
-    return false;
-  }
-
-  // --- Stream the .bin (the manifest's full URL) into the inactive OTA slot -
-  Serial.printf("OTA: update %s -> %s\n", own_disp, avail_disp);
-  Serial.print("OTA: downloading "); Serial.println(file_url);
-  inhibit_sleep = true;  // keep awake through the flash
-
-  WiFiClientSecure uclient;
-#if ESP_ARDUINO_VERSION_MAJOR >= 3
-  uclient.setCACertBundle(rootca_crt_bundle_start, bundle_len);
-#else
-  uclient.setCACertBundle(rootca_crt_bundle_start);
-#endif
-  uclient.setTimeout(20000);
-
-  // Console progress to the USB serial (always on; MESH_DEBUG is off on the default
-  // observer profile). Non-capturing lambdas + a file-static decile, so the global
-  // httpUpdate object never holds a dangling reference after this function returns.
-  static int ota_progress_decile;
-  ota_progress_decile = -1;
-  httpUpdate.onProgress([](int cur, int total) {
-    if (total <= 0) return;
-    int d = (int)((int64_t)cur * 10 / total);
-    if (d != ota_progress_decile) { ota_progress_decile = d; Serial.printf("OTA: %d%%\n", d * 10); }
-  });
-  httpUpdate.onEnd([]() { Serial.println("OTA: write complete, rebooting..."); });
-  // Follow redirects. A release asset URL is a REDIRECT to the host actually holding
-  // the bytes -- GitHub 302s /releases/download/... to objects.githubusercontent.com --
-  // and without this HTTPUpdate treats the 302 as "Wrong HTTP Code" and aborts. STRICT
-  // is the RFC2616 behaviour and is enough here: this is a GET, and the redirect target
-  // is still fetched through the same TLS client, so it is verified against the embedded
-  // root bundle exactly as the first hop was.
-  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  httpUpdate.rebootOnUpdate(true);  // reboots into the new image on success
-  t_httpUpdate_return ret = httpUpdate.update(uclient, file_url);
-
-  // Only reached on failure (success reboots inside update()).
-  inhibit_sleep = false;
-  snprintf(reply, 160, "ERR: OTA failed (%d): %s", (int)ret,
-           httpUpdate.getLastErrorString().c_str());
-  Serial.print("OTA: FAILED - "); Serial.println(reply);
-  return false;
-#endif  // OTA_MANIFEST_BASE && OTA_VARIANT
-}
-#else
-bool ESP32Board::otaFromManifest(const char* current_ver, bool dry_run, char reply[], const uint8_t* controller_pubkey) {
-  strcpy(reply, "ERR: not supported");
+bool ESP32Board::stopOTAUpdate(char reply[]) {
+  (void)reply;
   return false;
 }
-#endif  // WITH_MQTT_BRIDGE
+bool ESP32Board::isOTAUpdateInProgress() const {
+  return false;
+}
+bool ESP32Board::isOTAPortalOpen() const {
+  return false;
+}
+void ESP32Board::maintainOTAUpdate(uint32_t now_ms) {
+  (void)now_ms;
+}
+#endif
 
 void ESP32Board::powerOff() {
   enterDeepSleep(0); // Do not wakeup
@@ -544,11 +209,13 @@ void ESP32Board::enterDeepSleep(uint32_t secs) {
   radio_driver.powerOff();
 
   // Keep LoRa inactive during deepsleep
+#ifdef P_LORA_NSS
   digitalWrite(P_LORA_NSS, HIGH);
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
   gpio_hold_en((gpio_num_t)P_LORA_NSS);
 #else
   rtc_gpio_hold_en((gpio_num_t)P_LORA_NSS);
+#endif
 #endif
 
   // Power off GPS if any

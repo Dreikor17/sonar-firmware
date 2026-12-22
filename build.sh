@@ -41,6 +41,7 @@ Build all kiss radio firmwares
 $ sh build.sh build-kiss-radio-firmwares
 
 Environment Variables:
+  MESHCORE_REDUCED_TLS=0: Disables reduced TLS for observer release builds (default: auto).
   DISABLE_DEBUG=1: Disables all debug logging flags (MESH_DEBUG, MESH_PACKET_LOGGING, etc.)
                    If not set, debug flags from variant platformio.ini files are used.
 
@@ -124,6 +125,9 @@ disable_debug_flags() {
 
 # build firmware for the provided pio env in $1
 build_firmware() {
+  # Keep variant-specific definitions local when a shard builds multiple targets.
+  local PLATFORMIO_BUILD_FLAGS="${PLATFORMIO_BUILD_FLAGS-}"
+
   # get env platform for post build actions
   ENV_PLATFORM=($(get_platform_for_env $1))
 
@@ -196,20 +200,39 @@ build_firmware() {
   # Deliberately injected here rather than declared in variants/*/platformio.ini
   # (where it used to be duplicated 28 times), for symmetry with OTA_VARIANT and
   # so a plain `pio run` leaves BOTH macros undefined — which is what makes
-  # ESP32Board.cpp's "ERR: OTA not configured (build via build.sh)" guard fire on
+  # ESP32ManifestOTA.cpp's "ERR: OTA not configured (build via build.sh)" guard fire on
   # dev builds. Do not add a default in a header: that would silently arm OTA on
   # locally built firmware. Note that PLATFORMIO_BUILD_FLAGS cannot reliably
   # override a -D coming from build_flags (SCons reorders -U/-D), which is why
   # the .ini declarations were removed rather than overridden.
   OTA_MANIFEST_BASE_URL="${OTA_MANIFEST_BASE_URL:-https://observer.gessaman.com/v}"
 
+  # The named bases let a running build select a different release channel.
+  OTA_MANIFEST_BASE_STABLE_URL="${OTA_MANIFEST_BASE_STABLE_URL:-https://observer.gessaman.com/v}"
+  OTA_MANIFEST_BASE_DEV_URL="${OTA_MANIFEST_BASE_DEV_URL:-https://observer.gessaman.com/beta/v}"
+  OTA_MANIFEST_BASE_POLL_URL="${OTA_MANIFEST_BASE_POLL_URL:-https://observer.gessaman.com/poll/v}"
+
+  local poll_availability_flag=""
+  if ! grep -Fxq -- "$1" scripts/poll-ota-variants.txt; then
+    poll_availability_flag=" -DOTA_POLL_UNAVAILABLE"
+  fi
+
   # add firmware version info to end of existing platformio build flags in environment vars.
   # OTA_VARIANT is the env name ($1) — it selects this build's slim per-variant manifest
   # (<OTA_MANIFEST_BASE>/<OTA_VARIANT>.json) that the observer pull-OTA fetches.
-  export PLATFORMIO_BUILD_FLAGS="${PLATFORMIO_BUILD_FLAGS} -DFIRMWARE_BUILD_DATE='\"${FIRMWARE_BUILD_DATE}\"' -DFIRMWARE_VERSION='\"${EMBEDDED_VERSION_STRING}\"' -DOTA_VARIANT='\"$1\"' -DOTA_MANIFEST_BASE='\"${OTA_MANIFEST_BASE_URL}\"'"
+  export PLATFORMIO_BUILD_FLAGS="${PLATFORMIO_BUILD_FLAGS} -DFIRMWARE_BUILD_DATE='\"${FIRMWARE_BUILD_DATE}\"' -DFIRMWARE_VERSION='\"${EMBEDDED_VERSION_STRING}\"' -DOTA_VARIANT='\"$1\"' -DOTA_MANIFEST_BASE='\"${OTA_MANIFEST_BASE_URL}\"' -DOTA_MANIFEST_BASE_STABLE='\"${OTA_MANIFEST_BASE_STABLE_URL}\"' -DOTA_MANIFEST_BASE_DEV='\"${OTA_MANIFEST_BASE_DEV_URL}\"' -DOTA_MANIFEST_BASE_POLL='\"${OTA_MANIFEST_BASE_POLL_URL}\"'${poll_availability_flag}"
 
   # disable debug flags if requested
   disable_debug_flags
+
+  # Scope the observer default to this target, including the merged binary.
+  case "$1" in
+    *observer*)
+      scripts/fetch_mbedtls_4k.sh --all
+      local MESHCORE_REDUCED_TLS="${MESHCORE_REDUCED_TLS-auto}"
+      export MESHCORE_REDUCED_TLS
+      ;;
+  esac
 
   # build firmware target
   pio run -e $1

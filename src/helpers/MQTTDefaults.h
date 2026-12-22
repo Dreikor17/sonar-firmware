@@ -6,9 +6,11 @@
 #include <MeshCore.h>
 #include "CommonCLI.h"
 #include "MQTTPacketFilter.h"
+#include "MQTTConnectionPolicy.h"
+#include "MQTTNeighborsPolicy.h"
 #include "MQTTPresets.h"
 
-// Compile-time defaults for fresh /mqtt_prefs (override via platformio build_flags).
+// Compile-time defaults for fresh /mqtt.json (override via platformio build_flags).
 // Example:
 //   -D MQTT_DEFAULT_SLOT1_PRESET='"meshcore-ca-1"'
 //   -D MQTT_DEFAULT_IATA='"YYZ"'
@@ -68,8 +70,12 @@ static inline void applyMQTTDefaults(MQTTPrefs* prefs) {
   prefs->mqtt_raw_enabled = 0;
   prefs->mqtt_tx_enabled = 2;
   prefs->mqtt_rx_enabled = 1;
+  prefs->mqtt_advert_verify = 0;
   prefs->mqtt_status_interval = 300000;
+  prefs->mqtt_breaker_probe_min = MQTTConnectionPolicy::kBreakerProbeDefaultMinutes;
+  prefs->mqtt_selfheal_enabled = 0;  // opt-in
   prefs->wifi_power_save = 1;
+  prefs->wifi_tx_power = 0;  // board default
 
   mqttDefaultSlotPreset(prefs->mqtt_slot_preset[0], sizeof(prefs->mqtt_slot_preset[0]),
                         MQTT_DEFAULT_SLOT1_PRESET);
@@ -117,11 +123,20 @@ static inline void applyMQTTDefaults(MQTTPrefs* prefs) {
   //
   // A defaulted tail is a valid 24h interval (not 0), so an in-lineage upgrade from a
   // pre-neighbors payload is sane.
-  prefs->mqtt_neighbors_enabled = 1;
+  prefs->mqtt_neighbors_enabled = MQTT_NEIGHBORS_ON;  // ON for every slot, not upstream's per-preset auto
   // 12h, the floor the setter enforces -- the freshest the firmware allows. Topology
   // moves slowly, but a node added to the mesh should not wait a full day to become
   // selectable, and the extra cost over 24h is one zero-hop discover per day.
   prefs->mqtt_neighbors_interval = MQTT_NEIGHBORS_MIN_INTERVAL_MS;
+
+  prefs->display_timeout_secs = DISPLAY_TIMEOUT_DEFAULT_SECS;
+  prefs->display_flip = 0;
+  prefs->network_setup_complete = 0;
+  // Keep the poll channel's existing settings when saving observer preferences.
+  prefs->poll_interval_min = MQTT_POLL_INTERVAL_DEFAULT;
+  prefs->poll_status_hours = MQTT_POLL_STATUS_HOURS_DEFAULT;
+  prefs->poll_community = MQTT_POLL_COMMUNITY_DEFAULT;
+  prefs->poll_limit = MQTT_POLL_LIMIT_DEFAULT;
 }
 
 #endif // WITH_MQTT_BRIDGE
