@@ -189,7 +189,19 @@ if [ -n "$SONAR_LOCKED_SLOT1_PRESET" ]; then
   SONAR_LOCK_FLAGS=" -DSONAR_LOCKED_SLOT1_PRESET='\"${SONAR_LOCKED_SLOT1_PRESET}\"'"
 fi
 
-export PLATFORMIO_BUILD_FLAGS="${PLATFORMIO_BUILD_FLAGS:-} -DPROBE_CONTROLLER_PUBKEY='\"${SONAR_CONTROLLER_PUBKEY}\"' -DSONAR_PROBE_DEFAULTS=1${SONAR_LORA_FLAGS}${SONAR_LOCK_FLAGS}"
+# --- one update channel --------------------------------------------------------
+# MeshCore 1.19's build.sh compiles in three more channels (stable / dev / poll) and
+# defaults every one of them to the upstream project's servers. A Sonar node that
+# followed one would install a stock image: no probe, no relay, no console, so Echo
+# could never reach it again and the fix would be a site visit. Point all three at THIS
+# build's own channel so no other address is even in the image, and compile the
+# firmware-side lock (OtaChannel.h: every selector resolves to native, `ota branch`
+# refuses the rest). The manifest signature check is the third, independent wall.
+export OTA_MANIFEST_BASE_STABLE_URL="$OTA_MANIFEST_BASE_URL"
+export OTA_MANIFEST_BASE_DEV_URL="$OTA_MANIFEST_BASE_URL"
+export OTA_MANIFEST_BASE_POLL_URL="$OTA_MANIFEST_BASE_URL"
+
+export PLATFORMIO_BUILD_FLAGS="${PLATFORMIO_BUILD_FLAGS:-} -DPROBE_CONTROLLER_PUBKEY='\"${SONAR_CONTROLLER_PUBKEY}\"' -DSONAR_PROBE_DEFAULTS=1 -DSONAR_SINGLE_OTA_CHANNEL=1${SONAR_LORA_FLAGS}${SONAR_LOCK_FLAGS}"
 
 # Verify the baked key against the Echo that will actually task these nodes. Building an
 # image against the wrong controller is not recoverable over the air: the node accepts
@@ -396,6 +408,38 @@ for env in "${ENVS[@]}"; do
   if [ -f ".pio/build/$env/partitions.bin" ]; then
     "$PY" scripts/partition_signature.py ".pio/build/$env/partitions.bin" > "out/$env.partsig"
   fi
+
+  # IMAGE GATE: the update path is life support, so prove it is IN this image before
+  # anything is signed or published. A build without OTA_MANIFEST_BASE compiles OTA out
+  # silently, and 1.19 added channels that default to another project's servers -- either
+  # would strand every node that installed it. Fails the release on:
+  #   - no "sonar-manifest-v1" (the signature check is not in the image),
+  #   - no native channel tag, or one that is not this release's channel,
+  #   - any stable/dev/poll channel tag pointing anywhere else,
+  #   - the upstream server name anywhere in the image.
+  OTA_MANIFEST_BASE_URL="$OTA_MANIFEST_BASE_URL" APP_BIN=".pio/build/$env/firmware.bin" "$PY" - <<'PYGATE' || exit 1
+import os, re, sys
+data = open(os.environ["APP_BIN"], "rb").read()
+base = os.environ["OTA_MANIFEST_BASE_URL"].encode()
+bad = []
+if b"sonar-manifest-v1" not in data:
+    bad.append("no 'sonar-manifest-v1': the manifest signature check is not compiled in")
+tags = {m.group(1).decode(): m.group(2) for m in
+        re.finditer(rb"ota-base-(native|stable|dev|poll):([\x21-\x7e]+)", data)}
+if tags.get("native") != base:
+    bad.append(f"native channel is {tags.get('native')!r}, expected {base!r}")
+for ch in ("stable", "dev", "poll"):
+    if ch in tags and tags[ch] != base:
+        bad.append(f"{ch} channel points at {tags[ch]!r}")
+if b"observer.gessaman.com" in data:   # the update host; "agessaman" also appears as a broker preset username
+    bad.append("the upstream project's update server is named in the image")
+if bad:
+    print("ERROR: image gate failed for " + os.environ["APP_BIN"], file=sys.stderr)
+    for b in bad:
+        print("       - " + b, file=sys.stderr)
+    raise SystemExit(1)
+print("image gate: signed-update check present; every channel is " + base.decode())
+PYGATE
 
   # Full-flash image for a BLANK board. The release .bin is app-only (0x10000); a
   # factory-fresh device also needs bootloader, partition table and boot_app0, or it
