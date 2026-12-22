@@ -217,3 +217,16 @@ TEST(ProbePolicy, FloodBackoffFailsOpenBeforeNtp) {
 }
 
 }  // namespace
+
+// Relay budgets: 0 = that pool's default, and nothing -- setting or default -- may go
+// above the compiled-in one-a-second backstop.
+TEST(ProbePolicy, RelayBudgetDefaultsAndBackstop) {
+  EXPECT_EQ(probeEffectiveRelayMax(0, PROBE_RELAY_MAX_PER_HOUR), PROBE_RELAY_MAX_PER_HOUR);
+  EXPECT_EQ(probeEffectiveRelayMax(0, PROBE_OTA_RELAY_MAX_PER_HOUR), PROBE_OTA_RELAY_MAX_PER_HOUR);
+  EXPECT_EQ(probeEffectiveRelayMax(500, PROBE_RELAY_MAX_PER_HOUR), 500);
+  EXPECT_EQ(probeEffectiveRelayMax(PROBE_RELAY_HARD_MAX, 1), PROBE_RELAY_HARD_MAX);
+  EXPECT_EQ(probeEffectiveRelayMax(60000, 1), PROBE_RELAY_HARD_MAX);
+  EXPECT_EQ(probeEffectiveRelayMax(0, 60000), PROBE_RELAY_HARD_MAX);
+  // The update pool must hold at least one full measured update (589 frames).
+  EXPECT_GE(PROBE_OTA_RELAY_MAX_PER_HOUR, 589);
+}

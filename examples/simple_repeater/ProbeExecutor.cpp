@@ -28,6 +28,7 @@ ProbeExecutor::ProbeExecutor()
     _verify_guard(30, 60),
     _packet_guard(PROBE_DEFAULT_MAX_PER_HOUR * PROBE_PACKET_GUARD_MULTIPLIER, 3600),
     _relay_limiter(PROBE_RELAY_MAX_PER_HOUR, 3600),
+    _ota_relay_limiter(PROBE_OTA_RELAY_MAX_PER_HOUR, 3600),
     _n_accepted(0), _n_rejected(0), _n_ok(0), _n_timeout(0), _n_flood(0), _n_denied(0),
     _n_send_failed(0), _n_relay_tx(0),
     _last_reject(PRJ_NONE)
@@ -93,6 +94,22 @@ void ProbeExecutor::applyPrefs() {
   _session_limiter.setMaximum(per_hour);
   _packet_guard.setMaximum(probePacketGuardCeiling(_prefs->probe_max_per_hour));
   _applied_max     = _prefs->probe_max_per_hour;
+}
+
+// Which relay budget a frame is charged to. The claim is inside the signed token, so only
+// the controller can choose the pool. The ceiling is re-read from prefs on every frame:
+// setMaximum() keeps the window, so a change takes effect at once without refilling it.
+RateLimiter& ProbeExecutor::relayPool(const char* js, size_t jl) {
+  const char* pool = NULL; size_t pool_len = 0;
+  if (probeJsonGetString(js, jl, "pool", &pool, &pool_len)
+      && pool_len == 3 && memcmp(pool, "ota", 3) == 0) {
+    _ota_relay_limiter.setMaximum(probeEffectiveRelayMax(
+        _prefs->probe_ota_relay_max_per_hour, PROBE_OTA_RELAY_MAX_PER_HOUR));
+    return _ota_relay_limiter;
+  }
+  _relay_limiter.setMaximum(probeEffectiveRelayMax(
+      _prefs->probe_relay_max_per_hour, PROBE_RELAY_MAX_PER_HOUR));
+  return _relay_limiter;
 }
 
 uint32_t ProbeExecutor::nowSecs() const {
@@ -687,7 +704,7 @@ bool ProbeExecutor::onCommand(const char* token, size_t len, uint8_t reply_slot,
               // reason: a rate refusal must not evict ring slots.
               } else if (probeNonceSeen(&_nonces, nonce)) {
                 reject = PRJ_REPLAY;                // peek: ring untouched
-              } else if (!_relay_limiter.allow(nowSecs())) {
+              } else if (!relayPool(js, jl).allow(nowSecs())) {
                 // Relay TX is airtime this node's operator did not individually approve,
                 // so it carries its own budget on top of the session limiter.
                 reject = PRJ_RATE;

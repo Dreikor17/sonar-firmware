@@ -96,13 +96,34 @@ static inline uint8_t probeRoutePathCount(uint8_t out_path_len) {
   #define PROBE_FLOOD_ASSUMED_HOPS 4
 #endif
 
-// Hourly ceiling on RELAY transmissions. Separate from the session budget because a
+// Hourly ceilings on RELAY transmissions. Separate from the session budget because a
 // relay frame is not a session: nothing here waits for a reply, so nothing paces it
-// except this. Sized well below the session budget on purpose -- a controller that
-// needs more than this is doing something the node's operator should be asked about.
+// except these.
+//
+// Two pools. A firmware update over LoRa is hundreds of frames (one measured update was
+// 589), and when it shared one 120/hour pool with Find Best Route and relay recovery it
+// starved both for the hour. The controller marks update frames with a signed
+// "pool":"ota" claim; anything without it -- including every frame an older controller
+// sends -- is charged to the general pool, exactly as before.
+//
+// Both are settable (probe.relaymax / probe.otamax, 0 = the default here) so the
+// controller sets the working limits, never this file. PROBE_RELAY_HARD_MAX is the
+// compiled-in runaway backstop no setting can exceed: one frame a second.
 #ifndef PROBE_RELAY_MAX_PER_HOUR
-  #define PROBE_RELAY_MAX_PER_HOUR 120
+  #define PROBE_RELAY_MAX_PER_HOUR 240
 #endif
+#ifndef PROBE_OTA_RELAY_MAX_PER_HOUR
+  #define PROBE_OTA_RELAY_MAX_PER_HOUR 1200
+#endif
+#ifndef PROBE_RELAY_HARD_MAX
+  #define PROBE_RELAY_HARD_MAX 3600
+#endif
+
+// Effective relay budget for one pool: 0 = that pool's default, never above the backstop.
+static inline uint16_t probeEffectiveRelayMax(uint16_t configured, uint16_t dflt) {
+  uint16_t v = configured ? configured : dflt;
+  return v > PROBE_RELAY_HARD_MAX ? (uint16_t)PROBE_RELAY_HARD_MAX : v;
+}
 
 // Effective session budget: 0 in prefs means "use the built-in default".
 static inline uint16_t probeEffectiveMaxPerHour(uint16_t configured) {

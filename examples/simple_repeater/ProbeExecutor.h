@@ -182,6 +182,7 @@ public:
   // Re-arm both limiters from prefs. Must be called after loadPrefs(), because
   // the constructor runs before the stored prefs exist.
   void applyPrefs();
+  RateLimiter& relayPool(const char* js, size_t jl);
 
   void loop();
 
@@ -349,7 +350,8 @@ private:
   // Relay TX carries its own hourly budget on top of the session limiter: it is
   // airtime this node's operator did not individually approve, and unlike a probe
   // session there is no reply this node waits for to pace it.
-  RateLimiter    _relay_limiter;
+  RateLimiter    _relay_limiter;      // relay frames without a pool claim (Find Best Route, recovery)
+  RateLimiter    _ota_relay_limiter;  // relay frames signed "pool":"ota" (firmware update over LoRa)
   ProbeNonceRing _nonces;
 
   // Counters, surfaced through the CLI and the WebConfig stats endpoint.

@@ -108,6 +108,11 @@ public:
   // agreed to the moment it took this firmware. It stays its own switch so enabling
   // it is always a separate, deliberate act by the node's own operator.
   uint8_t  probe_relay_tx = 0;
+  // Relay frames per hour for each pool; 0 = built-in default (ProbePolicy.h). Set by the
+  // controller over the console (probe.relaymax / probe.otamax), capped by
+  // PROBE_RELAY_HARD_MAX. An older image ignores the keys and keeps its own default.
+  uint16_t probe_relay_max_per_hour = 0;
+  uint16_t probe_ota_relay_max_per_hour = 0;
 
   // NOTE: observer settings (MQTT/WiFi/timezone/SNMP/alert) are not in NodePrefs.
   // They live in MQTTPrefs, persisted separately to /mqtt.json, so this struct
@@ -296,6 +301,9 @@ private:
       // Letters only, per the "tree" note above — a digit in a storage key makes the
       // reader return TOK_ERROR and silently revert the value on every boot.
       def("relaytx", _parent->probe_relay_tx);
+      // Letters and '_' only (see "tree").
+      def("relay_hr", _parent->probe_relay_max_per_hour);
+      def("ota_hr",   _parent->probe_ota_relay_max_per_hour);
     }
   public:
     ProbePrefs(NodePrefs* parent) : _parent(parent) { }

@@ -469,6 +469,20 @@ bool CommonCLI::handleObserverSetCmd(uint32_t sender_timestamp, const char* conf
       savePrefs();
       sprintf(reply, "OK - %d probe sessions/hour", v ? v : PROBE_DEFAULT_MAX_PER_HOUR);
     }
+  } else if (memcmp(config, "probe.relaymax ", 15) == 0 || memcmp(config, "probe.otamax ", 13) == 0) {
+    // Relay frames per hour, per pool. The controller owns these; the compiled-in
+    // PROBE_RELAY_HARD_MAX is the ceiling nothing can raise.
+    const bool ota = config[6] == 'o';
+    int v = atoi(&config[ota ? 13 : 15]);
+    if (v < 0 || v > PROBE_RELAY_HARD_MAX) {
+      sprintf(reply, "Err - must be 0-%d (0 = default)", PROBE_RELAY_HARD_MAX);
+    } else {
+      if (ota) _prefs->probe_ota_relay_max_per_hour = (uint16_t)v;
+      else     _prefs->probe_relay_max_per_hour = (uint16_t)v;
+      savePrefs();
+      sprintf(reply, "OK - %u %s relay frames/hour", (unsigned)probeEffectiveRelayMax((uint16_t)v,
+              ota ? PROBE_OTA_RELAY_MAX_PER_HOUR : PROBE_RELAY_MAX_PER_HOUR), ota ? "update" : "general");
+    }
   } else if (memcmp(config, "probe.flood ", 12) == 0) {
     _prefs->probe_allow_flood = memcmp(&config[12], "on", 2) == 0;
     savePrefs();
@@ -1228,6 +1242,12 @@ bool CommonCLI::handleObserverGetCmd(uint32_t sender_timestamp, const char* conf
   } else if (memcmp(config, "probe.max", 9) == 0) {
     sprintf(reply, "> %u sessions/hour%s", (unsigned)probeEffectiveMaxPerHour(_prefs->probe_max_per_hour),
             _prefs->probe_max_per_hour ? "" : " (default)");
+  } else if (memcmp(config, "probe.relaymax", 14) == 0) {
+    sprintf(reply, "> %u frames/hour%s", (unsigned)probeEffectiveRelayMax(_prefs->probe_relay_max_per_hour,
+            PROBE_RELAY_MAX_PER_HOUR), _prefs->probe_relay_max_per_hour ? "" : " (default)");
+  } else if (memcmp(config, "probe.otamax", 12) == 0) {
+    sprintf(reply, "> %u frames/hour%s", (unsigned)probeEffectiveRelayMax(_prefs->probe_ota_relay_max_per_hour,
+            PROBE_OTA_RELAY_MAX_PER_HOUR), _prefs->probe_ota_relay_max_per_hour ? "" : " (default)");
   } else if (memcmp(config, "probe.flood", 11) == 0) {
     sprintf(reply, "> %s", _prefs->probe_allow_flood ? "on" : "off");
   } else if (memcmp(config, "probe.relaytx", 13) == 0) {
